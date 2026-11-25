@@ -258,6 +258,55 @@ bitten us more than once.
   frc)` round the piece and mark each line `// PROBE` so they all come out together. The boxes
   (`sd` ~57%) split as: hiders 11-13, `skyline_trim` 9-11, the other face work ~20, the per-tower
   tests ~15, the ordering 1-3.
+- **The bench repeats exactly for one build** (2026-11-24): two runs of `bench.steps` on the same
+  game.iso gave the same screen, pixel for pixel. One run per build is enough. But two *builds* aren't
+  like for like where a drone is in view: the bench times views in frames, so a faster build reaches
+  a later view with the patrols elsewhere (hub q0 113 to 67 on the bench, 88 to 77 a view like for
+  like). For a view's own figure, cut `bench_views` to 12 copies of it (mark the lines `// PROBE`).
+- **A bench where every view is `known` says PASS whatever happens**: read the late column, not the colour.
+- **A profiler build sends every polygon down jo's C path** (`__jo_profile_pixels`: 3d.c, `fast = false`),
+  so jo's `jo_3d_emit_polygon_call` and `__jo_3d_draw_polygon_slow` read high in a PC sampler profile
+  of it. Rank jo's emission against the game's own code from the debug readout on a normal build.
+- **Compare two PC sampler profiles in absolute samples**, not shares: with more late frames the same
+  work is a smaller share. `pcprof.py STATE ELF 250` (the default 40 hides the small parts as 0).
+- **PowerShell: `[IO.File]` calls use .NET's directory, not `Set-Location`'s**: give them absolute
+  paths. A relative one silently read the jo-engine root, and a "watchdogs off" profile ran with them on.
+- **What the watchdogs cost** (2026-11-24): `CITY_WATCHDOGS 0` turns them off for an A/B. 124 of the
+  bench's 178 late frames, and 20-35 points of cpu in every city view. Placed by jo's matrix now
+  (drone_draw.c), the beam's edges cut only by the planes the whole beam crosses, the scan line's
+  sight lines against the near boxes only. What's left is the beam's sheet and the model's polygons.
+- **A textured face cut by the CPU must stay a 4-corner quad that starts at its first corner**
+  (2026-11-24, the city's piers): VDP1 puts the texture's top-left on the first corner listed.
+  `frustum_clip` keeps the order but can start the list elsewhere (a cut by the screen's right edge
+  came out B', LB, LT, T': the texture turned a quarter), and a cut across a quad's top partway
+  along leaves 5 corners, fanned into quads that each get the whole texture (the piers leaned over).
+  Turn a 4-corner result back; cut a 5+ again without the top and bottom planes, or draw it flat.
+  And level.c's upright side (LB, LT, RT, RB) lays a texture on its side: its x runs up the wall.
+- **A texture stays put on a wall only if the wall isn't cut along the texture's run** (2026-11-24,
+  the city's piers sliding as you walked; the arena's walls never did): VDP1 has no UVs, so a cut
+  quad gets the whole texture squeezed into what's left, and a cut that moves with you (the near
+  plane, the screen's sides) slides it. Cut only where the pattern doesn't change (the piers: top
+  and foot), and give the rest to jo whole: VDP1 cuts at the screen per pixel, and jo's near-only
+  subdivision tiles what reaches past its guard band, each tile with its own piece. For the few
+  sides beside you that cost nothing on the bench (`grey_side_add`, `side_planes`).
+- **A line costs a face; a polyline's one depth breaks it** (2026-11-24, the watchdog's beam): its
+  8 edge lines were a third of hub q0's late frames, whatever they were cut by. VDP1's polyline
+  (4 corners, one command) cut 50 of 359, but jo sorts it by one depth for all four edges: by its
+  middle the far edges went behind the see-through sides (dotted), by its nearest corner over a
+  roof in front. Fine for an outline nothing can be between; not for one round a volume.
+- **See-through sides must be cut at the screen, not the guard band**: their screen door makes VDP1
+  walk every pixel off the screen too (the beam's: overruns 19 to 148). Solid faces are the other way.
+- **Hand the slave whole objects, with shared state set on its side** (2026-11-24, the watchdog
+  models: 287 late to 122 at hub q0, measured with the beam's polylines in). Shared attributes (colours, fog) set and drawn one after the
+  other inside one slave job, never by the master meanwhile; anything that takes from a counter the
+  master also uses (object_fog_quad's tables) worked out by the master first and handed over.
+  `slave_draw_mesh_placed_here` places a mesh with whichever CPU's matrix runs the job.
+- **Every face costs ~0.8% of a frame at 60 fps** (clip, jo's transform, its sort): an orange strip on
+  every roof edge within 2000 was 29 faces more looking out from the hub, cpu 108% to 131%. Within
+  1000, 2 more. Count faces before adding a decoration to every box; fade it in by distance.
+- **Leaving a big textured face for jo to cut costs the CPUs**: not clipping the city's sides by the
+  screen's top and bottom (to keep their texture straight) made jo cut them in tiles: hub q2 cpu
+  108% to 127%. Bisect such a change against the bench, one switch per run.
 - **The same film can differ a lot from run to run when watchdogs are about:** the street jump
   missed 3 frames on one run and 11 on the next. Film twice before believing a change.
 - **Slow motion (Z) doesn't slow the game on foot:** shots in it land at normal speed.
@@ -275,6 +324,7 @@ bitten us more than once.
   mirror and the HUD: jo tests sprites against it too. A covering wall must be deeper than the near plane
   at every corner, or it isn't drawn and only VDP2 shows. The hole check can't see that: read the shots.
 - **The pause menu's Wireframe** (last line, after Jump to): `jo_3d_set_wireframe` live, no build of its own.
+- **The pause menu's Freeze view** (last line, L ten times; 2026-11-25): paused, the debug camera draws only what your own view sent the frame you paused, cut where it was cut (level.c, `level_view_begin` keeps the frustum). Fly up and back (B + up, then down, C + down to look) to see work spent behind you or behind towers; R again shows everything for comparison, and the debug line's `poly` gives both counts. Film `freeze_view.steps`. Only what goes through `level_view` (the city, the corridor, the sky): the arena's walls and trails cull by their own rules.
 - **jo's Logos/ folder** has the author's logos (logo-mark.png 240x160, ~2900 colours; 16 is close). jo
   has no splash screen; none's been asked for upstream (searched 2026-11-18).
 - **Upstream's optional low Work RAM code** (`JO_COMPILE_WITH_LOW_WORK_RAM_CODE`, 2026-11): off here.
@@ -308,6 +358,11 @@ bitten us more than once.
   then `python tests/e2e/pcprof.py NAME.mc0 game.elf`. main.c keeps the heap out of the histograms (the top
   128 KB of Low Work RAM). Mednafen's states land in /tmp/mednafen/mcs in the container; F5 must go to the
   focused window (`xdotool key F5`, not `--window`). Put everything back after, and unset PCPROF_FRAME.
+- **Before moving work to the slave, find what makes the master wait for it** (2026-11-24): giving the
+  slave three of the city's blocks in four left it 49% idle, but the master then sat 16% of its frame in
+  `jo_core_wait_for_slave`, at a wait before the sky only there because the sky changed `level_view`
+  for a moment. Giving that change its own copy of the view removed the wait: mid back 135% to 107%,
+  44 late frames to 0. Shared state a job reads must not change until it's done: copy it, don't wait.
 - **`sidle` near 0 doesn't mean the slave is busy**: the sampler showed it 62-87% idle in jo's job wait while
   the master ran at 100-120%. Measure before moving work between the CPUs.
 - **A jo_malloc block that doesn't fit High Work RAM goes to Low Work RAM, silently** (2026-11-19): main.c
