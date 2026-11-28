@@ -305,7 +305,10 @@ bool     jo_audio_load_wav(const char * const filename, jo_sound *sound);
  *  @remarks ffmpeg -i MUSIC.MP3 -acodec adpcm_ima_wav -ar 32000 MUSIC.WAV
  *  @remarks ffmpeg -i MUSIC.MP3 -acodec pcm_s16le -ar 22050 MUSIC.WAV
  *  @remarks Not with the CD audio tracks (jo_audio_play_cd_track()): both use the drive
- *  @return true if succeed otherwise false
+ *  @remarks The call doesn't wait for the drive: the game goes on while it seeks the file and reads its start, the music
+ *  plays a few frames later (jo_audio_is_music_playing() is true meanwhile). A file that can't be played stops it then
+ *  (JO_DEBUG: an error)
+ *  @return true if the file is found (and the memory of the music reserved), otherwise false
  */
 bool     jo_audio_play_music(const char * const filename, const bool loop);
 
@@ -349,7 +352,8 @@ unsigned int    jo_audio_get_music_underruns(void);
 bool     jo_audio_make_resident(jo_sound *sound);
 
 /** @brief Forget all the resident sounds (a new level): their room in the sound RAM is free again
- *  @remarks The jo_sound of the resident sounds must not be played any more
+ *  @remarks The jo_sound of the resident sounds must not be played any more. The room of a music stopped (jo_audio_stop_music())
+ *  is free again too: a music that plays keeps its room, and the room after it stays taken
  */
 void     jo_audio_free_resident(void);
 

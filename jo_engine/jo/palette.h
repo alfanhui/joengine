@@ -46,7 +46,7 @@
 /** @brief Create a new palette with 255 entries maximum
  *  @param output The new palette: output->data[k] is the color of the pixels of index k + 1 (the index 0 is transparent;
  *  the TGA files: their index + 1)
- *  @details See also jo_sprite_set_palette_id()
+ *  @details See also jo_sprite_set_palette()
  */
 void                jo_create_palette(jo_palette * const output);
 
@@ -81,6 +81,20 @@ static  __jo_force_inline jo_color  jo_palette_color(const jo_palette * const pa
     return ((jo_color)(palette->id * 256 + index));
 }
 
+/** @brief Change colors of a palette with the image of the frame: in a callback of jo_core_run(), the colors are written
+ *  in the color RAM at the VBLANK where the VDP1 displays the sprites of this frame (1 or 2 frames later), at once out of
+ *  jo_core_run()
+ *  @param palette Palette (jo_create_palette())
+ *  @param index Index of the first color (1 to 255: palette->data[index - 1])
+ *  @param colors Colors
+ *  @param count Colors count
+ *  @remarks For the palette animations (water, fire, flashes, fades of a palette): the sprites and the scroll screens change
+ *  their colors in the same field. palette->data[k] = color writes at once (before the image of the frame)
+ *  @remarks Until then palette->data and jo_get_palette_register() give the old colors
+ */
+void                jo_palette_set_colors(const jo_palette * const palette, const int index, const jo_color * const colors,
+                                          const int count);
+
 /** @brief Copies the image palette data to CRAM
  *  @param data Data source
  *  @param cram_addr Color RAM address
@@ -95,7 +109,7 @@ static  __jo_force_inline void    jo_palette_to_cram(unsigned short * restrict d
  *  @param output The new palette
  *  @param data Data source
  *  @param size Data size
- *  @details See also jo_sprite_set_palette_id()
+ *  @details See also jo_sprite_set_palette()
  */
 static  __jo_force_inline void        jo_create_palette_from(jo_palette * const output, unsigned short *data, unsigned int size)
 {
@@ -103,6 +117,31 @@ static  __jo_force_inline void        jo_create_palette_from(jo_palette * const 
     // (the color RAM full: written at the address 0)
     if (output->data != JO_NULL)
         jo_palette_to_cram(data, output->data, size);
+}
+
+/** @brief Write the colors of a sub-palette of 16 colors of a palette, for the 16 colors sprites in color bank mode
+ *  (jo_sprite_add_4bits_image(), jo_sprite_set_palette_4bits())
+ *  @param palette Palette (jo_create_palette())
+ *  @param subpalette_id Sub-palette (0 to JO_PALETTE_SUBPALETTES - 1)
+ *  @param colors JO_PALETTE_SUBPALETTE_COLORS colors: the color k of the pixels k (the color 0 is not used: the pixels 0 are
+ *  transparent)
+ *  @remarks The color k of the sub-palette s is palette->data[16 x s + k - 1] (palette->data[k] is the color of the index
+ *  k + 1). Written with the image of the frame (see jo_palette_set_colors()): a palette animation (the water, the fire, a
+ *  flash) changes with the sprites of the frame
+ */
+static  __jo_force_inline void        jo_palette_set_subpalette(const jo_palette * const palette, const int subpalette_id,
+                                                                const jo_color * const colors)
+{
+#ifdef JO_DEBUG
+    if (palette == JO_NULL || colors == JO_NULL)
+    {
+        jo_core_error("palette or colors is null");
+        return ;
+    }
+    if (__JO_INDEX_IS_WRONG(subpalette_id, JO_PALETTE_SUBPALETTES, "sub-palette id"))
+        return ;
+#endif
+    jo_palette_set_colors(palette, JO_MULT_BY_16(subpalette_id) + 1, colors + 1, JO_PALETTE_SUBPALETTE_COLORS - 1);
 }
 
 /** @brief Set palette index color

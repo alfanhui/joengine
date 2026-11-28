@@ -41,11 +41,17 @@
 #include "internal/core.h"
 
 #define JO_BLOCK_FREE           (~0)
+/** @brief The searches of jo_malloc_with_behaviour(): the slow memories, then the high work RAM */
+#define JO_MALLOC_PASSES        (2)
 
 typedef struct
 {
     short           zone;
     unsigned int    size;
+#if defined(JO_DEBUG) && defined(JO_CORE_WATCHDOG)
+    // (diagnostic: the code that asked for the block, see __jo_memory_check())
+    unsigned int    caller;
+#endif
 }                   jo_memory_block;
 
 static int __jo_memory_zone_index = 0;
@@ -194,6 +200,50 @@ static jo_memory_block  *jo_malloc_new_block(const int zone, const unsigned int 
     return (block);
 }
 
+/** @brief Check the header of a block: a size that stays in the zone, its zone or free (a buffer written past its end
+ *  breaks the header of the next block)
+ *  @param block Block
+ *  @param zone Index of the zone
+ *  @return true if the header is valid
+ */
+static  __jo_force_inline bool  jo_malloc_valid_block(const jo_memory_block * const block, const int zone)
+{
+    return (block->size >= sizeof(*block) && JO_MOD_POW2(block->size, 4) == 0 &&
+            block->size <= (unsigned int)(memory_zones[zone].high - (const unsigned char *)block) &&
+            (block->zone == JO_BLOCK_FREE || block->zone == zone));
+}
+
+#if defined(JO_DEBUG) && defined(JO_CORE_WATCHDOG)
+
+const void                      *__jo_memory_check(unsigned int * const previous)
+{
+    register int                zone;
+    const jo_memory_block       *block;
+    const jo_memory_block       *last;
+
+    for (JO_ZERO(zone); zone < __jo_memory_zone_index; ++zone)
+    {
+        last = JO_NULL;
+        block = (const jo_memory_block *)memory_zones[zone].begin;
+        while ((const unsigned char *)block < memory_zones[zone].high)
+        {
+            if (!jo_malloc_valid_block(block, zone))
+            {
+                previous[0] = (unsigned int)last;
+                previous[1] = last != JO_NULL ? last->size : 0;
+                previous[2] = last != JO_NULL ? last->caller : 0;
+                previous[3] = last != JO_NULL ? (unsigned int)(unsigned short)last->zone : 0;
+                return (block);
+            }
+            last = block;
+            block = (const jo_memory_block *)(((const unsigned char *)block) + block->size);
+        }
+    }
+    return (JO_NULL);
+}
+
+#endif
+
 #ifdef JO_DEBUG
 
 /** @brief Check if the memory is used from the slave CPU or from an interrupt (a VBLANK callback): the blocks of the zones
@@ -206,9 +256,45 @@ static jo_memory_block  *jo_malloc_new_block(const int zone, const unsigned int 
 
 #endif
 
+/** @brief jo_malloc() takes the slower memories first (see jo_malloc_set_slow_memory_first()) */
+static bool             __jo_malloc_slow_memory_first = false;
+
+void                    jo_malloc_set_slow_memory_first(const bool enabled)
+{
+    __jo_malloc_slow_memory_first = enabled;
+}
+
+/** @brief A zone searched in a pass of jo_malloc_with_behaviour(): all the zones in one pass, or the slow memories in the
+ *  first pass and the high work RAM in the second one */
+static  __jo_force_inline bool  jo_malloc_zone_in_pass(const int zone, const int pass)
+{
+    if (!__jo_malloc_slow_memory_first)
+        return (pass == 0);
+    return (JO_IS_PTR_IN_HIGH_WORK_RAM(memory_zones[zone].begin) == (pass != 0));
+}
+
+static jo_memory_block  *jo_malloc_in_zone(const int zone, const unsigned int n, const jo_malloc_behaviour behaviour)
+{
+    jo_memory_block     *block;
+
+    // Try to reuse a freed block first
+    if (behaviour != JO_FAST_ALLOCATION &&
+        (block = jo_malloc_find_free_block(zone, n, behaviour == JO_MALLOC_TRY_REUSE_SAME_BLOCK_SIZE)) != JO_NULL)
+        return (block);
+    // New block at the end of the used area
+    if ((block = jo_malloc_new_block(zone, n)) != JO_NULL)
+        return (block);
+    // The zone is full: any freed block is fine
+    if ((block = jo_malloc_find_free_block(zone, n, false)) != JO_NULL)
+        return (block);
+    // The last freed blocks may have been given back to the zone by jo_malloc_find_free_block()
+    return (jo_malloc_new_block(zone, n));
+}
+
 void	                *jo_malloc_with_behaviour(unsigned int n, const jo_malloc_behaviour behaviour)
 {
     register int        zone;
+    int                 pass;
     jo_memory_block     *block;
 
 #ifdef JO_DEBUG
@@ -226,23 +312,21 @@ void	                *jo_malloc_with_behaviour(unsigned int n, const jo_malloc_b
     n += sizeof(*block);
     while (JO_MOD_POW2(n, 4))
         ++n;
-    for (JO_ZERO(zone); zone < __jo_memory_zone_index; ++zone)
+    block = JO_NULL;
+    for (JO_ZERO(pass); pass < JO_MALLOC_PASSES && block == JO_NULL; ++pass)
+        for (JO_ZERO(zone); zone < __jo_memory_zone_index && block == JO_NULL; ++zone)
+            if (jo_malloc_zone_in_pass(zone, pass))
+                block = jo_malloc_in_zone(zone, n, behaviour);
+    if (block == JO_NULL)
+        return (JO_NULL);
+#if defined(JO_DEBUG) && defined(JO_CORE_WATCHDOG)
     {
-        // Try to reuse a freed block first
-        if (behaviour != JO_FAST_ALLOCATION &&
-            (block = jo_malloc_find_free_block(zone, n, behaviour == JO_MALLOC_TRY_REUSE_SAME_BLOCK_SIZE)) != JO_NULL)
-            return (block + 1);
-        // New block at the end of the used area
-        if ((block = jo_malloc_new_block(zone, n)) != JO_NULL)
-            return (block + 1);
-        // The zone is full: any freed block is fine
-        if ((block = jo_malloc_find_free_block(zone, n, false)) != JO_NULL)
-            return (block + 1);
-        // The last freed blocks may have been given back to the zone by jo_malloc_find_free_block()
-        if ((block = jo_malloc_new_block(zone, n)) != JO_NULL)
-            return (block + 1);
+        const void              *caller = __builtin_return_address(0);
+
+        block->caller = (unsigned int)caller;
     }
-    return (JO_NULL);
+#endif
+    return (block + 1);
 }
 
 void                            jo_reduce_memory_fragmentation(void)
@@ -324,17 +408,12 @@ int                     jo_memory_usage_percent(void)
         block = (jo_memory_block *)memory_zones[zone].begin;
         while ((unsigned char *)block < memory_zones[zone].high)
         {
+            // A broken header: the blocks after it are not counted (shown by the error screens: they read it, a crash there
+            // hid the error)
+            if (!jo_malloc_valid_block(block, zone))
+                break;
             if (block->zone == JO_BLOCK_FREE)
-            {
-#ifdef JO_DEBUG
-                if (block->size == 0 || JO_MOD_POW2(block->size, 4) != 0)
-                {
-                    jo_core_error("Memory corrupt: Block size is null");
-                    break;
-                }
-#endif
                 mem_free += block->size;
-            }
             block = (jo_memory_block *)(((unsigned char *)block) + block->size);
         }
     }

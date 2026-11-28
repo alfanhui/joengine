@@ -59,6 +59,10 @@ extern char		        __jo_sprintf_buf[JO_PRINTF_BUF_SIZE];
 
 /** @brief Set displayed screens
  *  @param scroll_screen_flags Scroll screens (You can pass multiple value using pipe(|). Example: JO_NBG1_SCREEN|JO_NBG2_SCREEN)
+ *  @remarks Called by a callback of jo_core_run(): applied when the VDP1 displays the image of the frame, with the VRAM
+ *  cycle patterns (a screen hidden or shown with the sprites of its frame); before jo_core_run() or in a VBLANK callback:
+ *  at the next VBLANK. The functions that show their screen when they set it (jo_vdp2_set_nbg1_8bits_bitmap()...) too.
+ *  What is written in the VRAM of a screen (its image, its map) is at once: load a screen hidden by an earlier frame
  */
 void            jo_set_displayed_screens(const jo_scroll_screen scroll_screen_flags);
 
@@ -74,6 +78,12 @@ void            jo_set_default_background_color(const jo_color background_color)
  *  @remarks jo_set_default_background_color() goes back to a single color
  */
 void            jo_set_background_line_colors(const jo_color * const colors);
+
+/** @brief Set the color of the border (the area of the TV outside the display area)
+ *  @param enabled true: the border takes the background color, false: black border (default)
+ *  @remarks Can be called at any time, the change is applied at the next VBLANK
+ */
+void            jo_vdp2_set_border_uses_background_color(const bool enabled);
 
 /*
 ███╗   ██╗██████╗  ██████╗ ██████╗     ██╗██████╗     ███████╗ ██████╗ ███╗   ██╗████████╗
@@ -189,6 +199,9 @@ void    jo_vdp2_set_nbg0_8bits_image(jo_img_8bits *img, int palette_id, bool ver
  *  @param vertical_flip Flip image vertically
  *  @param enabled Display NBG2 now
  *  @warning Image need to be clockwised rotated (right) because of an optimisation
+ *  @remarks The image (its width x its height bytes) and its map (8 KB) go in the VRAM bank B1, with the text of
+ *  jo_printf(); in B0 when B1 is full (NBG2 and NBG3 with images of 256 x 256: 64 KB each), the map with the image (a
+ *  screen reads its map and its image in the access slots of their banks)
  */
 void    jo_vdp2_set_nbg2_8bits_image(jo_img_8bits *img, int palette_id, bool vertical_flip, bool enabled);
 
@@ -198,6 +211,9 @@ void    jo_vdp2_set_nbg2_8bits_image(jo_img_8bits *img, int palette_id, bool ver
  *  @param vertical_flip Flip image vertically
  *  @param enabled Display NBG3 now
  *  @warning Image need to be clockwised rotated (right) because of an optimisation
+ *  @remarks The image (its width x its height bytes) and its map (8 KB) go in the VRAM bank B1, with the text of
+ *  jo_printf(); in B0 when B1 is full (NBG2 and NBG3 with images of 256 x 256: 64 KB each), the map with the image (a
+ *  screen reads its map and its image in the access slots of their banks)
  */
 void    jo_vdp2_set_nbg3_8bits_image(jo_img_8bits *img, int palette_id, bool vertical_flip, bool enabled);
 
@@ -209,6 +225,7 @@ void    jo_vdp2_set_nbg3_8bits_image(jo_img_8bits *img, int palette_id, bool ver
  *  @remarks Its memory is the memory of the 32768 colors bitmap: jo_vdp2_set_nbg1_16bits_bitmap() (and the images drawn in
  *  32768 colors: jo_vdp2_set_nbg1_image()...) set the 32768 colors bitmap again. A change of the screen mode changes its
  *  size: draw it again
+ *  @remarks NBG1 is displayed by the call: to fill it behind a loading screen, hide it again (jo_set_displayed_screens())
  *  @warning The last 2 pixels of the bitmap hold the color of the back screen
  */
 bool    jo_vdp2_set_nbg1_8bits_bitmap(const int palette_id);
@@ -255,6 +272,17 @@ void	jo_vdp2_set_nbg1_image(const jo_img * const img, short left, short top);
 /** @brief The NBG1 bitmap is in the VRAM (Internal usage, see __jo_vdp2_reserve_nbg1_bitmap()) */
 extern bool __jo_vdp2_nbg1_bitmap_reserved;
 
+/** @brief The NBG1 bitmap drawn (Internal usage: the hidden one with jo_vdp2_enable_nbg1_double_buffer()) */
+extern jo_color *__jo_vdp2_nbg1_bitmap;
+
+/** @brief The bitmap of jo_vdp2_swap_nbg1_bitmap() is not displayed yet (Internal usage) */
+extern volatile bool __jo_vdp2_nbg1_swapping;
+
+/** @brief Wait until the bitmap of jo_vdp2_swap_nbg1_bitmap() is displayed, before a drawing in NBG1 (Internal usage)
+ *  @return false if it can't be waited: in the frame of the swap, or in an interrupt handler
+ */
+bool    __jo_vdp2_wait_nbg1_swap(void);
+
 /** @brief Allocate and display the NBG1 bitmap at its first use (Internal usage)
  *  @return false if it can't be at the start of the bank A0 (the bank is used by other screens: line scroll tables, cells
  *  of NBG1 or RBG0). The drawing functions of the bitmap call it
@@ -268,6 +296,42 @@ bool    __jo_vdp2_reserve_nbg1_bitmap(void);
  *  @param color Clear color
  */
 void    jo_vdp2_clear_bitmap_nbg1(const jo_color color);
+
+/** @brief Double buffer of the NBG1 bitmap: the drawing functions of NBG1 draw in a hidden bitmap, displayed by
+ *  jo_vdp2_swap_nbg1_bitmap() with the sprites of the same frame (a new background without tearing, in the same field
+ *  as the sprites)
+ *  @return false if the second bitmap can't be allocated: the banks B0 and B1 (256 KB) must be free
+ *  @remarks The 2 bitmaps take the whole VRAM of the VDP2: no jo_printf() (JO_COMPILE_WITH_PRINTF_MODULE = 0 in the
+ *  makefile), no other scroll screen, no table of line scroll or of line colors
+ *  @remarks All the drawing functions of NBG1 (16 and 8 bits, images, maps, mode 7, software renderer) draw in the hidden
+ *  bitmap. It is transparent at the start, then it holds the image displayed before the last swap: draw it again whole,
+ *  or what changed in the 2 last images
+ */
+bool    jo_vdp2_enable_nbg1_double_buffer(void);
+
+/** @brief Display the hidden NBG1 bitmap (see jo_vdp2_enable_nbg1_double_buffer()), the next drawings are in the other one
+ *  @remarks In a callback of jo_core_run(): displayed with the sprites of this frame (1 or 2 frames later, the VDP1 draws
+ *  them). A drawing in NBG1 in a next frame waits until then (see jo_vdp2_nbg1_swap_pending()). Out of jo_core_run(): at
+ *  the next VBLANK
+ *  @warning No drawing in NBG1 after the swap in the same frame: it would be in the bitmap still displayed
+ */
+void    jo_vdp2_swap_nbg1_bitmap(void);
+
+/** @brief The bitmap of the last jo_vdp2_swap_nbg1_bitmap() is not displayed yet
+ *  @return true: a drawing in NBG1 would wait for it
+ */
+bool    jo_vdp2_nbg1_swap_pending(void);
+
+/** @brief The VBLANK when the bitmap of the last jo_vdp2_swap_nbg1_bitmap() was displayed
+ *  @return Value of jo_core_get_vblank_count() at that VBLANK (check jo_vdp2_nbg1_swap_pending() first)
+ *  @remarks Useful to count the time a new screen of the game was really shown
+ */
+unsigned int    jo_vdp2_get_nbg1_swap_vblank(void);
+
+/** @brief One NBG1 bitmap again (see jo_vdp2_enable_nbg1_double_buffer()): the banks B0 and B1 are free
+ *  @remarks The image displayed stays
+ */
+void    jo_vdp2_disable_nbg1_double_buffer(void);
 
 /*
 ███╗   ███╗ ██████╗ ██╗   ██╗███████╗       ██╗       ███████╗ ██████╗  ██████╗ ███╗   ███╗
@@ -287,6 +351,20 @@ void    jo_vdp2_clear_bitmap_nbg1(const jo_color color);
  */
 void	jo_vdp2_move_nbg1(const int x, const int y);
 
+/** @brief Move NBG2 (scrolling by whole pixels: NBG2 and NBG3 have no fraction and no zoom)
+ *  @param x Horizontal scroll (pixels)
+ *  @param y Vertical scroll (lines)
+ *  @remarks The image of jo_vdp2_set_nbg2_8bits_image() is repeated on the 512 x 512 pixels of the screen, and the screen
+ *  wraps: a tileable image of 256 x 256 scrolls without end (snow, rain, clouds)
+ */
+void    jo_vdp2_move_nbg2(const int x, const int y);
+
+/** @brief Move NBG3 (see jo_vdp2_move_nbg2())
+ *  @param x Horizontal scroll (pixels)
+ *  @param y Vertical scroll (lines)
+ */
+void    jo_vdp2_move_nbg3(const int x, const int y);
+
 /** @brief Scroll NBG1 with a fraction of pixel (fixed point: 8 bits of fraction are used)
  *  @param x Horizontal scroll (pixels of NBG1)
  *  @param y Vertical scroll
@@ -296,6 +374,8 @@ void    jo_vdp2_move_nbg1_fixed(const jo_fixed x, const jo_fixed y);
 /** @brief Zoom NBG1 width and height independently
  *  @param width_factor Width zoom factor
  *  @param height_factor Height zoom factor
+ *  @remarks Called by a callback of jo_core_run(): applied when the VDP1 displays the image of the frame (in step with
+ *  the sprites and the 3D of the frame); before jo_core_run() or in a VBLANK callback: at the next VBLANK
  */
 void	jo_vdp2_zoom_nbg1f(const float width_factor, const float height_factor);
 
@@ -303,6 +383,8 @@ void	jo_vdp2_zoom_nbg1f(const float width_factor, const float height_factor);
  *  @param width_factor Coordinate increment (horizontal): JO_FIXED_1 normal, JO_FIXED_1 / 2 twice bigger (8 bits of
  *  fraction are used)
  *  @param height_factor Coordinate increment (vertical)
+ *  @remarks Called by a callback of jo_core_run(): applied when the VDP1 displays the image of the frame (in step with
+ *  the sprites and the 3D of the frame); before jo_core_run() or in a VBLANK callback: at the next VBLANK
  */
 void    jo_vdp2_zoom_nbg1_fixed(const jo_fixed width_factor, const jo_fixed height_factor);
 
@@ -325,6 +407,8 @@ void	jo_vdp2_move_nbg0(const int x, const int y);
 /** @brief Zoom NBG0 width and height independently
  *  @param width_factor Width zoom factor
  *  @param height_factor Height zoom factor
+ *  @remarks Called by a callback of jo_core_run(): applied when the VDP1 displays the image of the frame (in step with
+ *  the sprites and the 3D of the frame); before jo_core_run() or in a VBLANK callback: at the next VBLANK
  */
 void	jo_vdp2_zoom_nbg0f(const float width_factor, const float height_factor);
 
@@ -332,6 +416,8 @@ void	jo_vdp2_zoom_nbg0f(const float width_factor, const float height_factor);
  *  @param width_factor Coordinate increment (horizontal): JO_FIXED_1 normal, JO_FIXED_1 / 2 twice bigger (8 bits of
  *  fraction are used)
  *  @param height_factor Coordinate increment (vertical)
+ *  @remarks Called by a callback of jo_core_run(): applied when the VDP1 displays the image of the frame (in step with
+ *  the sprites and the 3D of the frame); before jo_core_run() or in a VBLANK callback: at the next VBLANK
  */
 void    jo_vdp2_zoom_nbg0_fixed(const jo_fixed width_factor, const jo_fixed height_factor);
 
@@ -366,6 +452,7 @@ static  __jo_force_inline void	jo_vdp2_zoom_nbg0(const float factor)
  *  @param x1 horizontal location of the end of the line
  *  @param y1 vertical location of the end of the line
  *  @param color Color (ex: JO_COLOR_Red)
+ *  @remarks The pixels outside the bitmap (JO_VDP2_WIDTH x JO_VDP2_HEIGHT) are not drawn
  */
 void        jo_vdp2_draw_bitmap_nbg1_line(int x0, int y0, int x1, int y1, const jo_color color);
 
@@ -388,13 +475,19 @@ static  __jo_force_inline void	jo_vdp2_draw_bitmap_nbg1_square(const int x, cons
  *  @param x horizontal location
  *  @param y vertical location
  *  @param color Color (ex: JO_COLOR_Red)
+ *  @remarks Nothing is drawn outside the bitmap (JO_VDP2_WIDTH x JO_VDP2_HEIGHT)
  */
 static  __jo_force_inline void	jo_vdp2_put_pixel_bitmap_nbg1(const int x, const int y, const jo_color color)
 {
+    // (a pixel outside the bitmap was written in the other banks of the VRAM (the text of jo_printf()), or before the VRAM)
+    if ((unsigned int)x >= JO_VDP2_WIDTH || (unsigned int)y >= JO_VDP2_HEIGHT)
+        return;
     // (the bitmap at its first use, see __jo_vdp2_reserve_nbg1_bitmap())
     if (!__jo_vdp2_nbg1_bitmap_reserved && !__jo_vdp2_reserve_nbg1_bitmap())
         return;
-    *(((unsigned short *)JO_VDP2_VRAM_A0) + x + y * JO_VDP2_WIDTH) = color;
+    if (__jo_vdp2_nbg1_swapping)
+        __jo_vdp2_wait_nbg1_swap();
+    __jo_vdp2_nbg1_bitmap[x + y * JO_VDP2_WIDTH] = color;
 }
 
 /** @brief Put pixel in NBG1 using composite color
@@ -545,7 +638,7 @@ void    jo_disable_all_screen_mozaic(void);
 ███████╗██║██║ ╚████║███████╗    ███████║╚██████╗██║  ██║╚██████╔╝███████╗███████╗
 ╚══════╝╚═╝╚═╝  ╚═══╝╚══════╝    ╚══════╝ ╚═════╝╚═╝  ╚═╝ ╚═════╝ ╚══════╝╚══════╝
 
-▲ ONLY WORKS IF BACKGROUND IMAGE IS LOADED THROUH jo_vdp2_set_nbg1_8bits_image() ▲
+▲ ONLY WORKS IF BACKGROUND IMAGE IS LOADED THROUGH jo_vdp2_set_nbg1_8bits_image() ▲
   OTHERWISE IT MAY GLITCH
 */
 
@@ -576,6 +669,21 @@ void                                jo_vdp2_disable_nbg1_line_scroll(void);
  *  the vertical cell scroll of NBG1
  */
 int                                 *jo_vdp2_enable_nbg1_line_scroll_xy(void);
+
+/** @brief Tables of jo_vdp2_next_nbg1_line_scroll_xy(): the one displayed, the ones of the frames waiting for their image
+ *  (the CPUs are up to 3 frames ahead of it), the one being written */
+# define JO_NBG1_SCROLL_XY_FRAME_TABLES  (5)
+
+/** @brief The table of jo_vdp2_enable_nbg1_line_scroll_xy() for the current frame, displayed with its image, like the scroll
+ *  registers set by the frame: a ground scrolled by the table goes with the sprites and the other planes
+ *  @return A table like the one of jo_vdp2_enable_nbg1_line_scroll_xy(), to fill for every line shown; JO_NULL when there is
+ *  no memory
+ *  @remarks Call it once per frame, in a frame callback of jo_core_run(): each call gives the next of
+ *  JO_NBG1_SCROLL_XY_FRAME_TABLES tables (the first call allocates them, 2 KB each), the tables of the frames still waiting
+ *  are not touched. The table of jo_vdp2_enable_nbg1_line_scroll_xy(), written directly, is displayed at once: 1 to 2
+ *  frames before the sprites of the same frame (a ground scrolled through it slid under the sprites and the clouds of NBG2)
+ */
+int                                 *jo_vdp2_next_nbg1_line_scroll_xy(void);
 
 /** @brief Compute NBG1 horizontal line scroll effect using specific offset
  *  @param offset Offset in scroll table returned by jo_vdp2_enable_nbg1_line_scroll()
@@ -681,8 +789,14 @@ typedef enum
  *  @param width Width (pixels)
  *  @param height Height (lines)
  *  @remarks Then choose its screens with jo_vdp2_enable_window(). The glows (jo/glow.h) use the 2 windows
+ *  @remarks Called by a callback of jo_core_run(): applied when the VDP1 displays the image of the frame (in step with
+ *  the sprites and the 3D of the frame); before jo_core_run() or in a VBLANK callback: at the next VBLANK
  */
 void    jo_vdp2_set_window(const int window, int x, int y, int width, int height);
+
+/** @brief Line window tables of a window (see jo_vdp2_set_window_lines()): the one displayed, the ones of the frames
+ *  waiting for their image (the CPUs are up to 3 frames ahead of it), the one being written */
+# define JO_VDP2_LINE_WINDOW_TABLES         (5)
 
 /** @brief Set a window of any shape: its left and right pixels on each line
  *  @param window JO_VDP2_WINDOW_0 or JO_VDP2_WINDOW_1
@@ -690,7 +804,10 @@ void    jo_vdp2_set_window(const int window, int x, int y, int width, int height
  *  @param count Line count (up to 512)
  *  @param left Left pixel of each line (count values)
  *  @param right Right pixel of each line, included (count values; smaller than left: nothing on the line)
- *  @return true if succeed, false if the VDP2 memory is full (2 KB per window)
+ *  @return true if succeed, false if the VDP2 memory is full (JO_VDP2_LINE_WINDOW_TABLES tables of 2 KB per window: one
+ *  per frame, the ones of the frames waiting for their image are kept; one table when the memory is short)
+ *  @remarks Called by a callback of jo_core_run(): applied when the VDP1 displays the image of the frame (in step with
+ *  the sprites and the 3D of the frame); before jo_core_run() or in a VBLANK callback: at the next VBLANK
  */
 bool    jo_vdp2_set_window_lines(const int window, const int top, const int count, const short * const left, const short * const right);
 
@@ -700,6 +817,8 @@ bool    jo_vdp2_set_window_lines(const int window, const int top, const int coun
  *  @param y Vertical position of the center (lines)
  *  @param radius Radius (pixels)
  *  @return true if succeed, false if the VDP2 memory is full
+ *  @remarks Called by a callback of jo_core_run(): applied when the VDP1 displays the image of the frame (in step with
+ *  the sprites and the 3D of the frame); before jo_core_run() or in a VBLANK callback: at the next VBLANK
  */
 bool    jo_vdp2_set_window_circle(const int window, const int x, const int y, const int radius);
 
@@ -708,11 +827,15 @@ bool    jo_vdp2_set_window_circle(const int window, const int x, const int y, co
  *  @param window JO_VDP2_WINDOW_0 or JO_VDP2_WINDOW_1
  *  @param area JO_VDP2_WINDOW_SHOW_INSIDE or JO_VDP2_WINDOW_SHOW_OUTSIDE
  *  @remarks A screen with the 2 windows is hidden where one of the 2 windows hides it
+ *  @remarks Called by a callback of jo_core_run(): applied when the VDP1 displays the image of the frame (in step with
+ *  the sprites and the 3D of the frame); before jo_core_run() or in a VBLANK callback: at the next VBLANK
  */
 void    jo_vdp2_enable_window(const jo_scroll_screen screens, const int window, const jo_vdp2_window_area area);
 
 /** @brief The screens are shown on all the screen again (see jo_vdp2_enable_window())
  *  @param screens Screens
+ *  @remarks Called by a callback of jo_core_run(): applied when the VDP1 displays the image of the frame (in step with
+ *  the sprites and the 3D of the frame); before jo_core_run() or in a VBLANK callback: at the next VBLANK
  */
 void    jo_vdp2_disable_window(const jo_scroll_screen screens);
 
@@ -729,7 +852,9 @@ typedef enum
     JO_VDP2_BLEND_ADD = 1,
     /** @brief Option of JO_VDP2_BLEND_RATIO and JO_VDP2_BLEND_ADD (example: JO_VDP2_BLEND_RATIO | JO_VDP2_BLEND_EXTENDED):
      *  when the screen under is also mixed, the 2 screens under the top screen are mixed together (3 screens are seen
-     *  through each other). Not in the 640 and 704 pixels modes */
+     *  through each other). Not in the 640 and 704 pixels modes. In the color RAM modes 1 and 2, a third image in palette
+     *  colors is not mixed (the ratios 4:0:0 of the VDP2 manual): the 2 screens above it are mixed without it, an effect
+     *  between them looks flat and opaque (don't draw it where it covers the other mixed screen) */
     JO_VDP2_BLEND_EXTENDED = 2
 }                                   jo_vdp2_blend_mode;
 
@@ -755,6 +880,15 @@ void    jo_vdp2_enable_blend(const jo_scroll_screen screens, unsigned char ratio
  *  palette pixel, the MSB of its color in the color RAM (the jo colors have it: clear it in the palette, color & 0x7FFF)
  */
 void    jo_vdp2_blend_rgb_sprites_only(const bool rgb_only);
+
+/** @brief Mix only the sprites of one priority (jo_vdp2_enable_blend(JO_SPRITE_SCREEN, ratio)), in the blend mode of the
+ *  other screens: lights or smoke drawn as palette sprites with a priority register of their own (jo_vdp2_set_sprite_priorities()),
+ *  their pixels choosing their ratio (jo_vdp2_set_sprite_blend_ratios()), over a background that keeps its ratio
+ *  transparencies (the additive sprites set the mode "add" for all the screens, see jo_enable_additive_sprites())
+ *  @param priority The priority of the mixed sprites (1 to 7), 0: all the sprites again
+ *  @remarks Give this priority to no other sprite: the RGB pixels have the priority register 0
+ */
+void    jo_vdp2_blend_sprites_of_priority(const unsigned char priority);
 
 /** @brief The screens are opaque again (see jo_vdp2_enable_blend())
  *  @param screens Screens

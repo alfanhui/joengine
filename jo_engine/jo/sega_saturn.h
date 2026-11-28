@@ -155,6 +155,12 @@
  *  @warning MC Hammer: don't touch this
  */
 # define JO_PALETTE_MAX             (8)
+/** @brief Colors of a sub-palette: a palette is JO_PALETTE_SUBPALETTES sub-palettes of 16 colors, for the 16 colors
+ *  sprites in color bank mode (jo_sprite_add_4bits_image(), jo_sprite_set_palette_4bits(), jo_palette_set_subpalette())
+ */
+# define JO_PALETTE_SUBPALETTE_COLORS (16)
+/** @brief Sub-palettes of a palette */
+# define JO_PALETTE_SUBPALETTES     (16)
 /** @brief VDP2 VRAM Bank size (128 kilobytes) */
 # define JO_VDP2_BANK_SIZE          (0x20000)
 
@@ -782,6 +788,8 @@ static  __jo_force_inline void      jo_cpu_cache_purge(void)
 # define JO_SCSP_BASE_SAMPLING_RATE         (44100)
 /** @brief Total level register value (attenuation) from a volume
  *  @param VOLUME 0 (silent) to 127 (max)
+ *  @remarks The register counts steps of 0.375 dB: a step of VOLUME is 0.75 dB, 8 steps less about half the amplitude
+ *  (-6 dB)
  */
 # define JO_SCSP_TOTAL_LEVEL(VOLUME)        (((127 - ((VOLUME) & 127)) << 1) & 0xFF)
 
@@ -868,6 +876,14 @@ static  __jo_force_inline void      jo_cpu_cache_purge(void)
 ╚═╝  ╚═╝╚══════╝╚══════╝╚═╝     ╚══════╝╚═╝  ╚═╝╚══════╝
 
 */
+
+/** @brief The bits of an address that tell its memory (the cache-through mirror 0x2... gives the same memory) */
+# define JO_MEMORY_AREA_MASK                        (0x0FF00000)
+
+/** @brief Check if the pointer is in the high work RAM, the fastest memory of the CPUs (cached or not)
+ *  @param PTR Pointer
+ */
+# define JO_IS_PTR_IN_HIGH_WORK_RAM(PTR)            ((((unsigned int)(PTR)) & JO_MEMORY_AREA_MASK) == JO_WORK_RAM_HIGH)
 
 /** @brief Check if the pointer is inside user area WORK RAM
  *  @param PTR Pointer
