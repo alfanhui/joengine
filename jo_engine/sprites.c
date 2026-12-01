@@ -71,6 +71,9 @@ unsigned short          __jo_sprite_lut[JO_MAX_SPRITE];
 /* Mean color of the pixels of a texture with smaller copies (set by jo_3d_set_texture_mipmaps() in 3d.c), 0: unknown. A
    polygon with the texture seen as a thin line is drawn with it (see jo_3d_emit_sliver()) */
 unsigned short          __jo_sprite_mean_color[JO_MAX_SPRITE];
+/* The anchor of each sprite (see jo_sprite_set_anchor()) */
+short                   __jo_sprite_anchor_x[JO_MAX_SPRITE];
+short                   __jo_sprite_anchor_y[JO_MAX_SPRITE];
 /* Gouraud tables of jo_set_gouraud_shading_colors() (see JO_SPRITE_GOURAUD_OFFSET in internal/sprites.h) */
 int                     __jo_gouraud_shading_runtime_index = -1;
 int                     __jo_gouraud_shading_set = 0;
@@ -223,6 +226,9 @@ int				            __jo_sprite_replace(const jo_img * const img, const int sprit
     __jo_sprite_end_codes[sprite_id] = false;
     __jo_sprite_mean_color[sprite_id] = 0;
 #ifdef JO_COMPILE_WITH_3D_SUPPORT
+#ifdef JO_COMPILE_WITH_3D_FOG_SUPPORT
+    __jo_3d_fog_forget_texture(sprite_id);
+#endif
     if (__jo_sprite_quad != JO_NULL && __jo_sprite_quad[sprite_id] != JO_NULL)
         jo_3d_free_sprite_quad(sprite_id);
 #endif // JO_COMPILE_WITH_3D_SUPPORT
@@ -293,6 +299,11 @@ static int                  __internal_jo_sprite_add_prefix(void * const data, c
     __jo_sprite_end_codes[__jo_sprite_id] = false;
     __jo_sprite_lut[__jo_sprite_id] = 0;
     __jo_sprite_mean_color[__jo_sprite_id] = 0;
+#ifdef JO_COMPILE_WITH_3D_FOG_SUPPORT
+    __jo_3d_fog_forget_texture(__jo_sprite_id);
+#endif
+    JO_ZERO(__jo_sprite_anchor_x[__jo_sprite_id]);
+    JO_ZERO(__jo_sprite_anchor_y[__jo_sprite_id]);
     picture->data = (void *)(JO_VDP1_VRAM + JO_MULT_BY_8(texture->adr));
 
     if (data != JO_NULL)
@@ -485,6 +496,76 @@ int				            jo_sprite_add_8bits_image(const jo_img_8bits * const img)
     return __internal_jo_sprite_add(img->data, img->width, img->height, JO_VDP1_TEXTURE_SIZE_SHIFT_256_COLORS);
 }
 
+/** @brief Bits of a texel of the 16 colors and of the 256 colors textures, their texels in a word of the VRAM */
+# define JO_SPRITE_4BITS                    (4)
+# define JO_SPRITE_8BITS                    (8)
+# define JO_SPRITE_4BITS_PER_WORD           (4)
+# define JO_SPRITE_8BITS_PER_WORD           (2)
+
+/** @brief The end code at each texel of a word of a 16 colors texture and of a 256 colors texture (the first texel in the
+ *  high bits): the end code has all the bits of the texel set, it is also the mask of the texel */
+static const unsigned short         __jo_sprite_4bits_masks[JO_SPRITE_4BITS_PER_WORD] =
+{
+    JO_VDP1_4BITS_END_CODE << (3 * JO_SPRITE_4BITS), JO_VDP1_4BITS_END_CODE << (2 * JO_SPRITE_4BITS),
+    JO_VDP1_4BITS_END_CODE << JO_SPRITE_4BITS, JO_VDP1_4BITS_END_CODE
+};
+static const unsigned short         __jo_sprite_8bits_masks[JO_SPRITE_8BITS_PER_WORD] =
+{
+    JO_VDP1_8BITS_END_CODE << JO_SPRITE_8BITS, JO_VDP1_8BITS_END_CODE
+};
+
+/** @brief The word of a texel of a 16 or 256 colors texture
+ *  @param x Texel
+ *  @param bits Bits per texel: JO_SPRITE_4BITS or JO_SPRITE_8BITS (a constant)
+ */
+static  __jo_force_inline int       jo_sprite_texel_word(const int x, const int bits)
+{
+    return (bits == JO_SPRITE_4BITS ? JO_DIV_BY_4(x) : JO_DIV_BY_2(x));
+}
+
+/** @brief The bits of a texel of a 16 or 256 colors texture in its word (see jo_sprite_texel_word()) */
+static  __jo_force_inline unsigned short jo_sprite_texel_mask(const int x, const int bits)
+{
+    return (bits == JO_SPRITE_4BITS ? __jo_sprite_4bits_masks[JO_MOD_POW2(x, JO_SPRITE_4BITS_PER_WORD)] :
+                                      __jo_sprite_8bits_masks[JO_MOD_POW2(x, JO_SPRITE_8BITS_PER_WORD)]);
+}
+
+/** @brief The end codes of a 16 or 256 colors sprite (see jo_sprite_add_end_codes())
+ *  @param sprite_id Sprite Id
+ *  @param bits Bits per texel: JO_SPRITE_4BITS or JO_SPRITE_8BITS (a constant)
+ *  @return false if the picture uses the end code as a color (nothing written)
+ */
+static  __jo_force_inline bool      jo_sprite_add_palette_end_codes(const int sprite_id, const int bits)
+{
+    volatile unsigned short         *line;
+    unsigned short                  mask;
+    int                             words;
+    int                             width;
+    int                             y;
+    int                             x;
+    int                             last;
+
+    width = __jo_sprite_def[sprite_id].width;
+    words = jo_sprite_texel_word(width, bits);
+    line = (volatile unsigned short *)(JO_VDP1_VRAM + JO_MULT_BY_8(__jo_sprite_def[sprite_id].adr));
+    for (JO_ZERO(y); y < __jo_sprite_def[sprite_id].height; ++y, line += words)
+        for (JO_ZERO(x); x < width; ++x)
+        {
+            mask = jo_sprite_texel_mask(x, bits);
+            if ((line[jo_sprite_texel_word(x, bits)] & mask) == mask)
+                return (false);
+        }
+    line = (volatile unsigned short *)(JO_VDP1_VRAM + JO_MULT_BY_8(__jo_sprite_def[sprite_id].adr));
+    for (JO_ZERO(y); y < __jo_sprite_def[sprite_id].height; ++y, line += words)
+    {
+        for (last = width - 1; last >= 0 && (line[jo_sprite_texel_word(last, bits)] & jo_sprite_texel_mask(last, bits)) == 0; --last)
+            ;
+        for (x = last + 1; x <= last + 2 && x < width; ++x)
+            line[jo_sprite_texel_word(x, bits)] |= jo_sprite_texel_mask(x, bits);
+    }
+    return (true);
+}
+
 JO_LOW_WORK_RAM_CODE
 bool                        jo_sprite_add_end_codes(const int sprite_id)
 {
@@ -494,22 +575,37 @@ bool                        jo_sprite_add_end_codes(const int sprite_id)
     int                     x;
     int                     last;
 
-    if (sprite_id < 0 || sprite_id > __jo_sprite_id || __jo_sprite_pic[sprite_id].color_mode != JO_VDP1_TEXTURE_SIZE_SHIFT_32K_COLORS)
+    if (sprite_id < 0 || sprite_id > __jo_sprite_id)
         return (false);
     if (__jo_sprite_end_codes[sprite_id])
         return (true);
     // The texture may still be copied in VRAM by the DMA controller (see __jo_sprite_replace())
     jo_dma_wait();
-    width = __jo_sprite_def[sprite_id].width;
-    line = (jo_color *)(JO_VDP1_VRAM + JO_MULT_BY_8(__jo_sprite_def[sprite_id].adr));
-    for (JO_ZERO(y); y < __jo_sprite_def[sprite_id].height; ++y, line += width)
+    if (__jo_sprite_pic[sprite_id].color_mode == JO_VDP1_TEXTURE_SIZE_SHIFT_16_COLORS)
     {
-        for (last = width - 1; last >= 0 && line[last] == JO_COLOR_Transparent; --last)
-            ;
-        // The VDP1 stops drawing the line after 2 end codes (a transparent line: at its start)
-        for (x = last + 1; x <= last + 2 && x < width; ++x)
-            line[x] = JO_VDP1_RGB_END_CODE;
+        if (!jo_sprite_add_palette_end_codes(sprite_id, JO_SPRITE_4BITS))
+            return (false);
     }
+    else if (__jo_sprite_pic[sprite_id].color_mode == JO_VDP1_TEXTURE_SIZE_SHIFT_256_COLORS)
+    {
+        if (!jo_sprite_add_palette_end_codes(sprite_id, JO_SPRITE_8BITS))
+            return (false);
+    }
+    else if (__jo_sprite_pic[sprite_id].color_mode == JO_VDP1_TEXTURE_SIZE_SHIFT_32K_COLORS)
+    {
+        width = __jo_sprite_def[sprite_id].width;
+        line = (jo_color *)(JO_VDP1_VRAM + JO_MULT_BY_8(__jo_sprite_def[sprite_id].adr));
+        for (JO_ZERO(y); y < __jo_sprite_def[sprite_id].height; ++y, line += width)
+        {
+            for (last = width - 1; last >= 0 && line[last] == JO_COLOR_Transparent; --last)
+                ;
+            // The VDP1 stops drawing the line after 2 end codes (a transparent line: at its start)
+            for (x = last + 1; x <= last + 2 && x < width; ++x)
+                line[x] = JO_VDP1_RGB_END_CODE;
+        }
+    }
+    else
+        return (false);
     __jo_sprite_end_codes[sprite_id] = true;
     return (true);
 }
@@ -610,7 +706,130 @@ void                    jo_sprite_draw_rotated_fixed(const int sprite_id, const 
     jo_sprite_draw_4p_fixed(sprite_id, p, z, true);
 }
 
+void                    jo_sprite_draw_segment_fixed(const int sprite_id, const jo_fixed x0, const jo_fixed y0,
+                                                     const jo_fixed x1, const jo_fixed y1, const jo_fixed half_width,
+                                                     const jo_fixed z, const bool centered_style_coordinates)
+{
+    jo_pos2D_fixed      p[4];
+    jo_fixed            ax;
+    jo_fixed            ay;
+    jo_fixed            across;
+    jo_fixed            dx;
+    jo_fixed            dy;
+
+    ax = JO_ABS(x1 - x0);
+    ay = JO_ABS(y1 - y0);
+    across = JO_MAX(ax, ay) + JO_DIV_BY_2(JO_MIN(ax, ay));
+    if (across <= 0)
+        return;
+    // The half width over the length, then the normal of the segment scaled by it
+    across = jo_fixed_div(half_width, across);
+    dx = jo_fixed_mult(y1 - y0, across);
+    dy = -jo_fixed_mult(x1 - x0, across);
+    p[0].x = x0 - dx;
+    p[0].y = y0 - dy;
+    p[1].x = x0 + dx;
+    p[1].y = y0 + dy;
+    p[2].x = x1 + dx;
+    p[2].y = y1 + dy;
+    p[3].x = x1 - dx;
+    p[3].y = y1 - dy;
+    jo_sprite_draw_4p_fixed(sprite_id, p, z, centered_style_coordinates);
+}
+
 /** @brief Fill the attribute of a sprite with the current sprite attributes (see __jo_sprite_attributes_of_state()) */
+void                    jo_sprite_draw_turned_fixed(const int sprite_id, const jo_fixed x, const jo_fixed y, const jo_fixed z,
+                                                    const jo_fixed pivot_x, const jo_fixed pivot_y, const jo_angle angle,
+                                                    const bool centered_style_coordinates)
+{
+    jo_pos2D_fixed      p[4];
+    jo_fixed            s;
+    jo_fixed            c;
+    jo_fixed            right;
+    jo_fixed            bottom;
+
+    if (sprite_id < 0)
+        return;
+    jo_sincos_angle(angle, &s, &c);
+    right = jo_int2fixed(jo_sprite_get_width(sprite_id)) - pivot_x;
+    bottom = jo_int2fixed(jo_sprite_get_height(sprite_id)) - pivot_y;
+    // Corners (-pivot_x, -pivot_y), (right, -pivot_y), (right, bottom), (-pivot_x, bottom) turned: (u cos - v sin, u sin + v cos)
+    p[0].x = x + jo_fixed_mult(-pivot_x, c) - jo_fixed_mult(-pivot_y, s);
+    p[0].y = y + jo_fixed_mult(-pivot_x, s) + jo_fixed_mult(-pivot_y, c);
+    p[1].x = x + jo_fixed_mult(right, c) - jo_fixed_mult(-pivot_y, s);
+    p[1].y = y + jo_fixed_mult(right, s) + jo_fixed_mult(-pivot_y, c);
+    p[2].x = x + jo_fixed_mult(right, c) - jo_fixed_mult(bottom, s);
+    p[2].y = y + jo_fixed_mult(right, s) + jo_fixed_mult(bottom, c);
+    p[3].x = x + jo_fixed_mult(-pivot_x, c) - jo_fixed_mult(bottom, s);
+    p[3].y = y + jo_fixed_mult(-pivot_x, s) + jo_fixed_mult(bottom, c);
+    jo_sprite_draw_4p_fixed(sprite_id, p, z, centered_style_coordinates);
+}
+
+void                    jo_sprite_draw_anchored_turned_fixed(const int sprite_id, const jo_fixed x, const jo_fixed y,
+                                                             const jo_fixed z, const jo_angle angle,
+                                                             const bool centered_style_coordinates)
+{
+    if (sprite_id < 0)
+        return;
+    jo_sprite_draw_turned_fixed(sprite_id, x, y, z, jo_int2fixed(__jo_sprite_anchor_x[sprite_id]),
+                                jo_int2fixed(__jo_sprite_anchor_y[sprite_id]), angle, centered_style_coordinates);
+}
+
+void                    jo_sprite_draw_anchored(const int sprite_id, const int x, const int y, const int z, const bool flip,
+                                                const bool centered_style_coordinates)
+{
+    unsigned short      direction;
+    int                 left;
+    int                 top;
+
+    if (sprite_id < 0)
+        return;
+    left = x - (flip ? jo_sprite_get_width(sprite_id) - 1 - __jo_sprite_anchor_x[sprite_id] : __jo_sprite_anchor_x[sprite_id]);
+    top = y - __jo_sprite_anchor_y[sprite_id];
+    if (centered_style_coordinates)
+    {
+        left += __jo_screen.width_2;
+        top += __jo_screen.height_2;
+    }
+    direction = __jo_sprite_attributes.direction;
+    if (flip)
+        JO_ADD_FLAG(__jo_sprite_attributes.direction, JO_VDP1_H_FLIP);
+    else
+        JO_REMOVE_FLAG(__jo_sprite_attributes.direction, JO_VDP1_H_FLIP);
+    __jo_vdp1_draw_sprite3D2(sprite_id, left, top, z);
+    __jo_sprite_attributes.direction = direction;
+}
+
+void                    jo_sprite_draw_anchored_scaled_fixed(const int sprite_id, const jo_fixed x, const jo_fixed y,
+                                                             const jo_fixed z, const jo_fixed scale_x, const jo_fixed scale_y,
+                                                             const bool flip, const bool centered_style_coordinates)
+{
+    jo_pos2D_fixed      p[4];
+    jo_fixed            left;
+    jo_fixed            right;
+    jo_fixed            top;
+    jo_fixed            bottom;
+    int                 anchor;
+
+    if (sprite_id < 0)
+        return;
+    anchor = flip ? jo_sprite_get_width(sprite_id) - 1 - __jo_sprite_anchor_x[sprite_id] : __jo_sprite_anchor_x[sprite_id];
+    left = x - jo_fixed_mult(jo_int2fixed(anchor), scale_x);
+    right = left + jo_fixed_mult(jo_int2fixed(jo_sprite_get_width(sprite_id)), scale_x);
+    top = y - jo_fixed_mult(jo_int2fixed(__jo_sprite_anchor_y[sprite_id]), scale_y);
+    bottom = top + jo_fixed_mult(jo_int2fixed(jo_sprite_get_height(sprite_id)), scale_y);
+    // (flipped: the left corners on the right, the texture read from its right edge)
+    p[0].x = flip ? right : left;
+    p[1].x = flip ? left : right;
+    p[2].x = p[1].x;
+    p[3].x = p[0].x;
+    p[0].y = top;
+    p[1].y = top;
+    p[2].y = bottom;
+    p[3].y = bottom;
+    jo_sprite_draw_4p_fixed(sprite_id, p, z, centered_style_coordinates);
+}
+
 static  __jo_force_inline void __jo_set_sprite_attributes(jo_vdp1_sprite_attribute *attr, const int sprite_id)
 {
     __jo_sprite_attributes_of_state(attr, sprite_id, &__jo_sprite_attributes);

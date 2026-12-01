@@ -35,6 +35,10 @@
 #ifndef __JO_MATH_H__
 # define __JO_MATH_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /*
 ███╗   ███╗ █████╗ ████████╗██╗  ██╗     ██████╗ ██████╗ ███╗   ██╗███████╗████████╗███████╗
 ████╗ ████║██╔══██╗╚══██╔══╝██║  ██║    ██╔════╝██╔═══██╗████╗  ██║██╔════╝╚══██╔══╝██╔════╝
@@ -479,6 +483,8 @@
  *  (|X| < 262144), the same values as before
  */
 # define JO_DEG_TO_ANGLE(X)         ((jo_angle)(int)((X) * 8192 / 45))
+/** @brief A whole turn in jo_angle units (65536: a jo_angle wraps around after it) */
+# define JO_ANGLE_TURN              (65536)
 /** @brief Convert a radian to jo_angle
  *  @param X Radian (constant expression friendly, usable in static initializers)
  *  @remarks For a constant: a radian computed at run time is converted by jo_fixed_rad2ANGLE(jo_float2fixed(X))
@@ -1502,6 +1508,44 @@ static __jo_force_inline int    jo_turn_toward(const int angle, const int target
     return (d < 0 ? d + 360 : d);
 }
 
+/** @brief Turn a jo_angle toward another one, by the shortest way
+ *  @param angle Current angle (jo_angle: 65536 per turn)
+ *  @param target Target angle
+ *  @param max_step Largest change (positive, under a half turn)
+ *  @return New angle
+ */
+static __jo_force_inline jo_angle   jo_angle_turn_toward(const jo_angle angle, const jo_angle target, const jo_angle max_step)
+{
+    short                           d;
+
+    // (the difference of 2 angles in 16 bits: the shortest way, -32768 to 32767)
+    d = (short)(target - angle);
+    if (d > max_step)
+        return ((jo_angle)(angle + max_step));
+    if (d < -max_step)
+        return ((jo_angle)(angle - max_step));
+    return (target);
+}
+
+/** @brief The sprite of an angle among sprites drawn in directions directions, the left half mirrored (a vehicle, a
+ *  character seen from above): the sprites 0 to directions / 2 go from the angle 0 to a half turn, clockwise; the other
+ *  angles show one of them flipped horizontally
+ *  @param angle Angle (jo_angle: 65536 per turn)
+ *  @param directions Number of directions in a turn (a power of 2: 8, 16, 32; a constant: the divisions become shifts)
+ *  @param flip Output: true if the sprite is drawn flipped
+ *  @return The sprite: 0 to directions / 2
+ */
+static __jo_force_inline int        jo_angle_to_direction(const jo_angle angle, const int directions, bool * const flip)
+{
+    unsigned int                    step;
+    unsigned int                    d;
+
+    step = JO_ANGLE_TURN / (unsigned int)directions;
+    d = (((unsigned short)angle + step / 2) & (JO_ANGLE_TURN - 1)) / step;
+    *flip = d > (unsigned int)directions / 2;
+    return ((int)(*flip ? (unsigned int)directions - d : d));
+}
+
 /*
 ██╗   ██╗███████╗ ██████╗████████╗ ██████╗ ██████╗
 ██║   ██║██╔════╝██╔════╝╚══██╔══╝██╔═══██╗██╔══██╗
@@ -1818,7 +1862,7 @@ float jo_vectorf_angle_between_radf(const jo_vectorf * const a, const jo_vectorf
  */
 static __jo_force_inline void   jo_matrix_identity(jo_matrix * const result)
 {
-    register int                i;
+    int                         i;
 
     for (i = 1; i < 15; ++i)
         JO_ZERO(result->table[i]);
@@ -1833,7 +1877,7 @@ static __jo_force_inline void   jo_matrix_identity(jo_matrix * const result)
  */
 static __jo_force_inline void   jo_matrixf_identity(jo_matrixf * const result)
 {
-    register int                i;
+    int                         i;
 
     for (i = 1; i < 15; ++i)
         result->table[i] = 0;
@@ -2084,7 +2128,7 @@ static __jo_force_inline void   jo_matrix_mul_vector4(const jo_matrix * const m,
 {
     jo_fixed                    columns[4][4];
     jo_fixed                    in[4];
-    register int                i;
+    int                         i;
 
     // (a copy: v and result can be the same vector)
     in[0] = v->x;
@@ -2115,8 +2159,8 @@ static __jo_force_inline void   jo_matrix_mul_vector4(const jo_matrix * const m,
 static __jo_force_inline void   jo_matrix_mul(const jo_matrix * const a, const jo_matrix * const b, jo_matrix * const result)
 {
     jo_matrix                   at;
-    register int                i;
-    register int                j;
+    int                         i;
+    int                         j;
 
     // The columns of a become contiguous rows: result->m[i][j] = sum of a->m[k][j] * b->m[i][k]
     jo_matrix_transpose(a, &at);
@@ -2290,6 +2334,10 @@ static __jo_force_inline short jo_direction_to_angle(const jo_8_directions direc
         return (0);
     }
 }
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* !__JO_MATH_H__ */
 

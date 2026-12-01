@@ -179,6 +179,30 @@ ifeq (1,${JO_COMPILE_WITH_3D_MODULE})
 	SRCS += $(JO_ENGINE_SRC_DIR)/3d.c $(JO_ENGINE_SRC_DIR)/model.c $(JO_ENGINE_SRC_DIR)/light.c $(JO_ENGINE_SRC_DIR)/glow.c $(JO_ENGINE_SRC_DIR)/water.c $(JO_ENGINE_SRC_DIR)/water_objects.c $(JO_ENGINE_SRC_DIR)/sun.c $(JO_ENGINE_SRC_DIR)/transparency.c
 endif
 
+# The fog of the 3D polygons (jo_3d_set_fog(), with the 3D module). Off: no code of the fog in the program, nothing tested
+# while the polygons are drawn
+ifeq (1,${JO_COMPILE_WITH_3D_MODULE})
+ifeq (1,${JO_COMPILE_WITH_3D_FOG_MODULE})
+	CCFLAGS += -DJO_COMPILE_WITH_3D_FOG_SUPPORT
+endif
+endif
+
+# The cel shading (with the 3D module): the light in bands (jo_3d_set_light_bands()) and the outlines of the objects
+# (jo_3d_draw_outline()). Off: no code of the cel shading in the program, the light of the polygons as before
+ifeq (1,${JO_COMPILE_WITH_3D_MODULE})
+ifeq (1,${JO_COMPILE_WITH_3D_CEL_SHADING_MODULE})
+	CCFLAGS += -DJO_COMPILE_WITH_3D_CEL_SHADING_SUPPORT
+endif
+endif
+
+# The light at the vertices (with the 3D module): a lit mesh with the gouraud shading of its vertices instead of a level
+# per polygon (jo_3d_set_mesh_smooth_light()). Off: no code of it in the program, nothing tested while the polygons are drawn
+ifeq (1,${JO_COMPILE_WITH_3D_MODULE})
+ifeq (1,${JO_COMPILE_WITH_3D_SMOOTH_LIGHT_MODULE})
+	CCFLAGS += -DJO_COMPILE_WITH_3D_SMOOTH_LIGHT_SUPPORT
+endif
+endif
+
 # Levels (.JOL files, see Documentation/level_format.md)
 SRCS += $(JO_ENGINE_SRC_DIR)/level.c $(JO_ENGINE_SRC_DIR)/entity.c $(JO_ENGINE_SRC_DIR)/cell.c $(JO_ENGINE_SRC_DIR)/weapon.c $(JO_ENGINE_SRC_DIR)/vehicle.c
 
@@ -213,6 +237,12 @@ endif
 # Maximum VDP1 commands per frame (1000 by default, see jo/vdp1_command_pipeline.h): smaller to save RAM
 ifneq (${JO_VDP1_MAX_COMMANDS},)
 	CCFLAGS += -DJO_VDP1_MAX_COMMANDS=${JO_VDP1_MAX_COMMANDS}
+endif
+
+# Entries of the table of the copies of the vertex indexes (1024 by default: 768 meshes, see jo_3d_set_polygon_indexes()
+# in jo/3d.h): a power of 2, up to 65536, 12 bytes each
+ifneq (${JO_3D_MAX_POLYGON_INDEXES},)
+	CCFLAGS += -DJO_3D_MAX_POLYGON_INDEXES=${JO_3D_MAX_POLYGON_INDEXES}
 endif
 
 ifeq (${JO_MAX_SPRITE},)
@@ -329,7 +359,26 @@ ifneq (${JO_LINK_WARNINGS},0)
 SYSOBJS += $(JO_ENGINE_SRC_DIR)/link_warnings.o
 endif
 
-OBJS = $(SRCS:.c=.o)
+# C++: the .cpp files of the game in SRCS (main.cpp...), compiled by the same compiler (the compilers of the engine have
+# cc1plus: Compiler/WINDOWS/src/build_gcc.sh, Compiler/MACOS/build_toolchain.sh). The options of the C, without the C
+# ones, and no exceptions, no RTTI, no locks around the static local variables (one thread): the code is as fast as the
+# C. The engine adds new and delete (on jo_malloc() and jo_free()) and the functions the C++ compiler calls
+# (jo_engine/cpp_support.cpp). The constructors of the global objects run before main(), before jo_core_init(): they
+# can't call the engine (jo_malloc() and new give JO_NULL there). _CXXFLAGS: options of the game for its C++ files only.
+# A game without .cpp file is compiled as before (the start code finds no constructor).
+# The C++ standard library (libstdc++: the one of GCC 8.4.0 in Compiler/WINDOWS/sh-elf on Windows and Linux, the one of
+# the compiler on macOS): its templates (<vector>, <array>, <algorithm>, <memory>, <optional>, <functional>...), their
+# memory from new (jo_malloc()). The game links only what it uses. No exceptions: an error (at() out of range...) stops
+# the game on the error screen. Not for a game: <iostream>, <thread>, <unordered_map> (float computations), std::string
+# in the frame loop (it allocates)
+ifneq ($(filter %.cpp,$(SRCS)),)
+SRCS += $(JO_ENGINE_SRC_DIR)/cpp_support.cpp
+LIBS += $(JO_CXX_LIBS)
+endif
+CXXFLAGS = $(filter-out -std=gnu99 -Wbad-function-cast -Werror=incompatible-pointer-types $(JO_NEWLIB_INCLUDE),$(CCFLAGS)) \
+	$(JO_CXX_INCLUDES) -std=gnu++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics
+
+OBJS = $(patsubst %.cpp,%.o,$(SRCS:.c=.o))
 
 ifeq ($(OS), Windows_NT)
 	# The commands are run by Windows (cmd.exe), not by the MSYS sh.exe: sh.exe (msys-1.0.dll) fails sometimes with
@@ -339,6 +388,7 @@ ifeq ($(OS), Windows_NT)
 	CONV=$(COMPILER_DIR)/WINDOWS/bin/sh-elf-objcopy.exe
 	CUE_MAKER=JoEngineCueMaker.exe
 	ISO_TO_BIN=JoEngineIsoToBin.exe
+	JO_CXX_LIBS = -lstdc++
 else ifeq ($(shell uname -s), Darwin)
 	# macOS: toolchain built by Compiler/MACOS/build_toolchain.sh, otherwise sh-elf-gcc from the PATH (SaturnSDK, etc.)
 	ifneq ($(wildcard $(COMPILER_DIR)/MACOS/bin/sh-elf-gcc),)
@@ -353,13 +403,23 @@ else ifeq ($(shell uname -s), Darwin)
 	CUE_MAKER="$(CUE_MAKER_EXE)"
 	ISO_TO_BIN_EXE=$(COMPILER_DIR)/MACOS/bin/JoEngineIsoToBin
 	ISO_TO_BIN="$(ISO_TO_BIN_EXE)"
-	CCFLAGS+="-I$(COMPILER_DIR)/WINDOWS/sh-elf/include"
+	JO_NEWLIB_INCLUDE = "-I$(COMPILER_DIR)/WINDOWS/sh-elf/include"
+	CCFLAGS += $(JO_NEWLIB_INCLUDE)
+	# C++: the headers and libstdc++ of the compiler (built by build_toolchain.sh), not those of the engine (GCC 8.4.0)
+	JO_CXX_LIBS = $(if $(filter-out libstdc++.a,$(shell $(CC) -m2 -print-file-name=libstdc++.a)),-lstdc++)
 else
 	CC=$(COMPILER_DIR)/LINUX/bin/sh-none-elf-gcc-8.2.0
 	CONV=$(COMPILER_DIR)/LINUX/bin/sh-none-elf-objcopy
 	CUE_MAKER="$(COMPILER_DIR)/LINUX/Other Utilities/JoEngineCueMaker"
 	ISO_TO_BIN="$(COMPILER_DIR)/LINUX/Other Utilities/JoEngineIsoToBin"
-	CCFLAGS+="-I$(COMPILER_DIR)/WINDOWS/sh-elf/include"
+	JO_NEWLIB_INCLUDE = "-I$(COMPILER_DIR)/WINDOWS/sh-elf/include"
+	CCFLAGS += $(JO_NEWLIB_INCLUDE)
+	# C++: the headers and libstdc++ of GCC 8.4.0 in Compiler/WINDOWS/sh-elf (target files, the same for both compilers),
+	# the C headers after them (their <cstdlib>... include the C headers with #include_next). -I, not -isystem: the system
+	# directories of this compiler are C (extern "C" around their headers: "template with C linkage")
+	JO_CXX_INCLUDES = -I"$(COMPILER_DIR)/WINDOWS/sh-elf/include/c++/8.4.0" \
+		-I"$(COMPILER_DIR)/WINDOWS/sh-elf/include/c++/8.4.0/sh-elf" -idirafter "$(COMPILER_DIR)/WINDOWS/sh-elf/include"
+	JO_CXX_LIBS = "$(COMPILER_DIR)/WINDOWS/sh-elf/lib/libstdc++.a"
 endif
 
 ASSETS_DIR=./cd
@@ -502,6 +562,9 @@ endif
 
 .c.o:
 	$(CC) $< $(DFLAGS) $(CCFLAGS) $(_CCFLAGS) -o $@
+
+%.o: %.cpp
+	$(CC) $< $(DFLAGS) $(CXXFLAGS) $(_CXXFLAGS) -o $@
 
 $(JO_ENGINE_SRC_DIR)/start.o: $(JO_ENGINE_SRC_DIR)/start.S
 	$(CC) -m2 -c $< -o $@

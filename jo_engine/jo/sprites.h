@@ -35,6 +35,10 @@
 #ifndef __JO_SPRITES_H__
 # define __JO_SPRITES_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /*
 ██╗███╗   ██╗████████╗███████╗██████╗ ███╗   ██╗ █████╗ ██╗
 ██║████╗  ██║╚══██╔══╝██╔════╝██╔══██╗████╗  ██║██╔══██╗██║
@@ -61,6 +65,11 @@ extern jo_picture_definition   __jo_sprite_pic[JO_MAX_SPRITE];
  *  @warning MC Hammer: don't touch this
  */
 extern unsigned short           __jo_sprite_lut[JO_MAX_SPRITE];
+/** @brief (internal engine usage) The anchor of each sprite (see jo_sprite_set_anchor()): pixels from its top left
+ *  corner
+ */
+extern short                    __jo_sprite_anchor_x[JO_MAX_SPRITE];
+extern short                    __jo_sprite_anchor_y[JO_MAX_SPRITE];
 /** @brief (internal engine usage)
  *  @warning MC Hammer: don't touch this
  */
@@ -188,14 +197,19 @@ int     jo_sprite_replace(const jo_img * const img, const int sprite_id);
  */
 int     jo_sprite_replace_4bits_image(const jo_img_4bits * const img, const int sprite_id);
 
-/** @brief Write the VDP1 end codes after the last visible pixel of each line of a sprite (RGB sprites)
+/** @brief Write the VDP1 end codes after the last visible pixel of each line of a sprite (RGB, 16 colors and 256 colors
+ *  sprites)
  *  @param sprite_id Sprite Id
- *  @return false if the sprite is not a RGB sprite
+ *  @return false if the sprite doesn't exist, or if its picture uses the end code as a color (16 and 256 colors: nothing
+ *  written, the sprite is drawn as before)
  *  @remarks The VDP1 stops drawing a line of a sprite after 2 end codes: the transparent pixels at the right of
  *  the lines (and the transparent lines) are not drawn, the sprite is drawn faster. Useful for the sprites with many
- *  transparent pixels (plants, clouds, smoke). The VDP1 draws all the pixels of a sprite flipped horizontally
- *  (it reads the lines from their end). Call it before jo_3d_set_texture_mipmaps()
- *  @warning The end code of the RGB sprites is the color 0x7FFF (white without the MSB): not used by the images
+ *  transparent pixels (plants, clouds, smoke, the letters of a font: a third of their pixels). The VDP1 draws all the
+ *  pixels of a sprite flipped horizontally (it reads the lines from their end). Call it before jo_3d_set_texture_mipmaps()
+ *  and before the sprite is the texture of a mesh
+ *  @warning The end code of the RGB sprites is the color 0x7FFF (white without the MSB): not used by the images. The end
+ *  code of the 16 colors sprites is the color 15, of the 256 colors sprites the color 255 (JO_VDP1_4BITS_END_CODE,
+ *  JO_VDP1_8BITS_END_CODE): a picture that uses it gets no end code
  */
 bool    jo_sprite_add_end_codes(const int sprite_id);
 
@@ -637,6 +651,121 @@ void        jo_sprite_draw_4p_fixed(const int sprite_id, const jo_pos2D_fixed * 
 void        jo_sprite_draw_rotated_fixed(const int sprite_id, const jo_fixed x, const jo_fixed y, const jo_fixed z,
                                          const jo_fixed half_width, const jo_fixed half_height, const int angle);
 
+/** @brief Display a sprite stretched along a segment on the screen (a beam, a bolt, a rope, a trail): its width across the
+ *  segment, its height along it (its top at the start)
+ *  @param sprite_id Sprite Id returned by jo_sprite_add(), jo_sprite_add_tga() or jo_sprite_add_image_pack()
+ *  @param x0 Horizontal position of the start (pixels, Q16.16)
+ *  @param y0 Vertical position of the start (pixels, Q16.16)
+ *  @param x1 Horizontal position of the end (pixels, Q16.16)
+ *  @param y1 Vertical position of the end (pixels, Q16.16)
+ *  @param half_width Half of the width across the segment (pixels, Q16.16)
+ *  @param z Z index (depth, Q16.16)
+ *  @param centered_style_coordinates true: (0, 0) is the center of the screen, false: the top left of the screen
+ *  @remarks The length is approximated (the longer side + half the shorter one: the width is up to 12 % off on a
+ *  diagonal): one division, no square root
+ */
+void        jo_sprite_draw_segment_fixed(const int sprite_id, const jo_fixed x0, const jo_fixed y0, const jo_fixed x1,
+                                         const jo_fixed y1, const jo_fixed half_width, const jo_fixed z,
+                                         const bool centered_style_coordinates);
+
+/*
+** Anchored sprites: each sprite has an anchor, the pixel of its texture drawn at the position given to the anchored
+** draws (the feet of a character, the hub of a wheel, the hand that holds a weapon, the center of an explosion). The
+** frames of an animation cut to their pixels (each its own size) stay in place: each one has the anchor of the same
+** point. The sprite packs give their anchors to their sprites (jo_sprite_add_pack())
+*/
+
+/** @brief Set the anchor of a sprite
+ *  @param sprite_id Sprite Id
+ *  @param x Horizontal position of the anchor, from the left of the texture (pixels, may be outside of it)
+ *  @param y Vertical position of the anchor, from the top of the texture (pixels, may be outside of it)
+ *  @remarks A new sprite has its anchor at (0, 0): its top left corner
+ */
+static  __jo_force_inline void          jo_sprite_set_anchor(const int sprite_id, const int x, const int y)
+{
+    __jo_sprite_anchor_x[sprite_id] = (short)x;
+    __jo_sprite_anchor_y[sprite_id] = (short)y;
+}
+
+/** @brief Get the horizontal position of the anchor of a sprite (see jo_sprite_set_anchor())
+ *  @param sprite_id Sprite Id
+ *  @return Pixels from the left of the texture
+ */
+static  __jo_force_inline int           jo_sprite_get_anchor_x(const int sprite_id)
+{
+    return (__jo_sprite_anchor_x[sprite_id]);
+}
+
+/** @brief Get the vertical position of the anchor of a sprite (see jo_sprite_set_anchor()): how far its top is above
+ *  the anchor (the height of a character above its feet)
+ *  @param sprite_id Sprite Id
+ *  @return Pixels from the top of the texture
+ */
+static  __jo_force_inline int           jo_sprite_get_anchor_y(const int sprite_id)
+{
+    return (__jo_sprite_anchor_y[sprite_id]);
+}
+
+/** @brief Display a sprite with its anchor at a position (see jo_sprite_set_anchor())
+ *  @param sprite_id Sprite Id
+ *  @param x Horizontal position of the anchor (pixels)
+ *  @param y Vertical position of the anchor (pixels)
+ *  @param z Z index (depth)
+ *  @param flip true: flipped horizontally around the anchor (a character turned to the left: the anchor pixel stays at
+ *  the position)
+ *  @param centered_style_coordinates true: (0, 0) is the center of the screen, false: the top left of the screen
+ *  @remarks The flip is the one given here, whatever jo_sprite_enable_horizontal_flip() (kept for the next draws). The
+ *  other effects of the sprites apply (the state set before the call)
+ */
+void        jo_sprite_draw_anchored(const int sprite_id, const int x, const int y, const int z, const bool flip,
+                                    const bool centered_style_coordinates);
+
+/** @brief Display a sprite scaled around its anchor (see jo_sprite_set_anchor()): a shadow that shrinks, an explosion that
+ *  grows, a parachute that opens, a door that turns (a horizontal scale only)
+ *  @param sprite_id Sprite Id
+ *  @param x Horizontal position of the anchor (pixels, Q16.16)
+ *  @param y Vertical position of the anchor (pixels, Q16.16)
+ *  @param z Z index (depth, Q16.16)
+ *  @param scale_x Horizontal scale (JO_FIXED_1: the size of the texture)
+ *  @param scale_y Vertical scale (JO_FIXED_1: the size of the texture)
+ *  @param flip true: flipped horizontally around the anchor
+ *  @param centered_style_coordinates true: (0, 0) is the center of the screen, false: the top left of the screen
+ *  @remarks Drawn on 4 points (jo_sprite_draw_4p_fixed()): the effects of the sprites apply
+ */
+void        jo_sprite_draw_anchored_scaled_fixed(const int sprite_id, const jo_fixed x, const jo_fixed y, const jo_fixed z,
+                                                 const jo_fixed scale_x, const jo_fixed scale_y, const bool flip,
+                                                 const bool centered_style_coordinates);
+
+/** @brief Display a sprite turned around a point of its texture (any angle: the 4 corners are computed, the sprite is
+ *  distorted by the VDP1)
+ *  @param sprite_id Sprite Id
+ *  @param x Horizontal position of the point (pixels, Q16.16)
+ *  @param y Vertical position of the point (pixels, Q16.16)
+ *  @param z Z index (depth, Q16.16)
+ *  @param pivot_x Horizontal position of the point in the texture, from its left (pixels, Q16.16: its center is half
+ *  its width)
+ *  @param pivot_y Vertical position of the point in the texture, from its top (pixels, Q16.16)
+ *  @param angle Angle (jo_angle: 65536 per turn, clockwise on the screen)
+ *  @param centered_style_coordinates true: (0, 0) is the center of the screen, false: the top left of the screen
+ *  @remarks Turned around its center: see also jo_sprite_draw_rotated_fixed() (degrees, any size). Around its anchor:
+ *  jo_sprite_draw_anchored_turned_fixed()
+ */
+void        jo_sprite_draw_turned_fixed(const int sprite_id, const jo_fixed x, const jo_fixed y, const jo_fixed z,
+                                        const jo_fixed pivot_x, const jo_fixed pivot_y, const jo_angle angle,
+                                        const bool centered_style_coordinates);
+
+/** @brief Display a sprite turned around its anchor (see jo_sprite_set_anchor()): a blade around its hub, an arm around
+ *  its shoulder, a hanging load around its hook
+ *  @param sprite_id Sprite Id
+ *  @param x Horizontal position of the anchor (pixels, Q16.16)
+ *  @param y Vertical position of the anchor (pixels, Q16.16)
+ *  @param z Z index (depth, Q16.16)
+ *  @param angle Angle (jo_angle: 65536 per turn, clockwise on the screen)
+ *  @param centered_style_coordinates true: (0, 0) is the center of the screen, false: the top left of the screen
+ */
+void        jo_sprite_draw_anchored_turned_fixed(const int sprite_id, const jo_fixed x, const jo_fixed y, const jo_fixed z,
+                                                 const jo_angle angle, const bool centered_style_coordinates);
+
 /*
 ** Colored shapes: VDP1 polygons of one color, drawn like the sprites (no texture, no sprite to add)
 */
@@ -874,6 +1003,10 @@ int                                   jo_sprite_usage_percent(void);
  *  @return Free bytes for the next sprites
  */
 unsigned int                          jo_sprite_free_memory(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* !__JO_SPRITES_H__ */
 

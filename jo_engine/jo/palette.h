@@ -35,6 +35,10 @@
 #ifndef __JO_PALETTE_H__
 # define __JO_PALETTE_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /** @brief Define the maximum of color entry available on each palette
  *  @warning MC Hammer: don't touch this
 */
@@ -49,6 +53,20 @@
  *  @details See also jo_sprite_set_palette()
  */
 void                jo_create_palette(jo_palette * const output);
+
+#ifdef JO_COMPILE_WITH_FS_SUPPORT
+
+/** @brief Read the colors of a palette file ("JPL1", written by Compiler/COMMON/jo_sprite_pack.py, see
+ *  Documentation/sprite_pack_format.md) into a palette: the colors of the sprite packs whose tables hold palette indexes
+ *  (jo_sprite_add_pack_palette(), jo_sprite_add_pack_bank())
+ *  @param filename File name in the current directory (like "HUD.PAL")
+ *  @param palette The palette, created by the call when its data is JO_NULL (jo_create_palette()): the color k of the
+ *  file is the index k + 1
+ *  @return false if the file is missing or not a palette file, or no palette is left in the color RAM
+ */
+bool                jo_palette_load(const char * const filename, jo_palette * const palette);
+
+#endif /* !JO_COMPILE_WITH_FS_SUPPORT */
 
 /** @brief Write the shades of colors in a palette for the palette lighting (see jo_3d_set_palette_light()): the shade s
  *  (0 = the darkest, levels - 1 = the brightest) of the color i is the index first + s * count + i
@@ -169,6 +187,10 @@ static  __jo_force_inline void        jo_set_printf_palette_color(const unsigned
     jo_set_palette_register(1 + JO_MULT_BY_16(index), color);
 }
 
+#endif
+
+#ifdef __cplusplus
+}
 #endif
 
 #endif /* !__JO_PALETTE_H__ */

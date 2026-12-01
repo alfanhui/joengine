@@ -35,6 +35,10 @@
 #ifndef __JO_VDP1_COMMAND_PIPELINE_H__
 # define __JO_VDP1_COMMAND_PIPELINE_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /*
 ** VDP1 VRAM layout:
 **
@@ -143,6 +147,10 @@ typedef struct
 # define JO_VDP1_END_CODE_DISABLE           (1 << 7)
 /** @brief End code of the RGB textures: the VDP1 stops drawing a line after 2 end codes (see jo_sprite_add_end_codes()) */
 # define JO_VDP1_RGB_END_CODE               (0x7FFF)
+/** @brief End code of the 16 colors textures (the color 15) */
+# define JO_VDP1_4BITS_END_CODE             (0xF)
+/** @brief End code of the 256 colors textures (the color 255) */
+# define JO_VDP1_8BITS_END_CODE             (0xFF)
 /** @brief Disable transparent pixel (texture) */
 # define JO_VDP1_TRANSPARENT_PIXEL_DISABLE  (1 << 6)
 /** @brief Texture color mode: 16 colors (color bank) */
@@ -385,6 +393,10 @@ int                         jo_vdp1_frame_command_count(void);
 
 /** @brief Most VDP1 commands in a frame (the next ones are not drawn) */
 int                         jo_vdp1_command_max(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* !__JO_VDP1_COMMAND_PIPELINE_H__ */
 

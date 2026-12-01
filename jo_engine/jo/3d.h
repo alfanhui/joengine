@@ -35,6 +35,10 @@
 #ifndef __JO_3D_H__
 # define __JO_3D_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #ifdef JO_COMPILE_WITH_3D_SUPPORT
 
 /** @brief Plane vertice table */
@@ -517,6 +521,99 @@ jo_3d_mesh       *jo_3d_create_sphere(const int radius, const unsigned int slice
  */
 void                        jo_3d_free_mesh(const jo_3d_mesh * const mesh);
 
+/** @brief Copy the vertex indexes of the polygons apart: the polygon loop reads 8 bytes per polygon instead of the 20 bytes
+ *  of a polygon (its normal is read only for the light): fewer cache misses, in the slow memory most of all (the
+ *  polygons of a level)
+ *  @param pdata Polygon data (a mesh: &mesh->data); called again: the copy is updated
+ *  @return false if out of memory or the table of the copies is full (JO_3D_MAX_POLYGON_INDEXES meshes, 3/4 of it):
+ *          the indexes of the polygons are read, as before
+ *  @remarks The table: 1024 entries by default (768 meshes), JO_3D_MAX_POLYGON_INDEXES in the makefile of the game for
+ *           more (a power of 2, up to 65536; 12 bytes per entry, allocated with the first copy)
+ *  @remarks 8 bytes per polygon, allocated with jo_malloc() (the high work RAM first). Found by the address of the
+ *           polygons: a change of pdata->polygons or of their count drops the copy; a change of the indexes of a polygon
+ *           needs this call again
+ *  @remarks Freed by jo_3d_free_mesh() and jo_3d_free_model(); see jo_3d_set_model_polygon_indexes() for the models
+ */
+bool                        jo_3d_set_polygon_indexes(const jo_3d_polygon_data * const pdata);
+
+/** @brief Free the copy of the vertex indexes of jo_3d_set_polygon_indexes() (nothing if there is none)
+ *  @param pdata Polygon data
+ */
+void                        jo_3d_free_polygon_indexes(const jo_3d_polygon_data * const pdata);
+
+#ifdef JO_COMPILE_WITH_3D_CEL_SHADING_SUPPORT
+
+/*
+** Cel shading (JO_COMPILE_WITH_3D_CEL_SHADING_MODULE = 1 in the makefile): the light in a few flat bands, and black
+** outlines around the objects (their silhouette), as a cartoon
+*/
+
+/** @brief The light of the engine (jo_3d_light()) in bands: each lit polygon (JO_3D_USE_LIGHT, the material option
+ *  jo_light 1) takes one level for its whole band instead of its own level: flat shades, no gradient. The levels of the
+ *  bands are softer than the light (half as far from the color of the polygon: a shadow, not black)
+ *  @param count Number of bands: 2 (shadow and light), 3 (shadow, middle, light), up to 32; 0 or 1: no bands (the
+ *         levels of the light as without the cel shading)
+ *  @remarks All the lit polygons drawn from now on, both CPUs, every way the light is applied (colors, textures with
+ *           their gouraud tables of the light, the palette lighting of jo_3d_set_palette_light()). The light is one
+ *           level per polygon: a smooth model (many small polygons) gives shapes that follow its curves
+ *  @remarks Its cost: one read of a table of 32 bytes for each lit polygon (even without bands, the option compiled)
+ */
+void                        jo_3d_set_light_bands(const int count);
+
+/** @brief An edge of an outline (see jo_3d_create_outline()): its 2 vertices, its 2 polygons */
+typedef struct
+{
+    unsigned short          a;
+    unsigned short          b;
+    unsigned short          p;
+    unsigned short          q;
+}                           jo_3d_outline_edge;
+
+/** @brief The edges of a mesh for its outline (jo_3d_create_outline()) */
+typedef struct
+{
+    jo_3d_outline_edge      *edges;
+    unsigned int            edge_count;
+    const jo_3d_polygon     *polygons;      // The polygons of the mesh (checked by jo_3d_draw_outline())
+    unsigned int            polygon_count;
+    unsigned char           *facing;        // Each polygon, each frame: facing the camera or not (internal usage)
+}                           jo_3d_outline;
+
+/** @brief Find the edges of a mesh for its outline (when it is loaded: a sort of its edges)
+ *  @param pdata Polygon data (a mesh: &mesh->data, a model: &model->mesh->data)
+ *  @return The outline (one allocation: 8 bytes per edge, 1 byte per polygon, about 17 bytes per polygon for a closed
+ *          mesh), JO_NULL if out of memory or more than 65534 polygons
+ *  @remarks An edge is the side of 2 polygons that share its 2 vertices (the vertices welded by the converter, see
+ *           jo_model.py); a side of one polygon (an open edge: the end of a part pushed into another one, a leg in a
+ *           body) is not outlined. Free it with jo_3d_free_outline()
+ */
+jo_3d_outline               *jo_3d_create_outline(const jo_3d_polygon_data * const pdata);
+
+/** @brief Free an outline of jo_3d_create_outline()
+ *  @param outline Outline (JO_NULL: nothing)
+ */
+void                        jo_3d_free_outline(jo_3d_outline * const outline);
+
+/** @brief Draw the outline of the object just drawn (jo_3d_mesh_draw(), jo_3d_model_draw(), jo_3d_model_draw_morph(),
+ *  jo_3d_model_draw_pose()): VDP1 lines on its silhouette, the edges between a polygon facing the camera and a polygon
+ *  facing away
+ *  @param outline The outline of the object (jo_3d_create_outline() of its mesh or of its model)
+ *  @param color Color of the lines (JO_COLOR_Black for a cartoon)
+ *  @param thickness 1 or 2 pixels (2: a polygon one pixel wide for each edge, the same number of commands)
+ *  @return The number of lines (one VDP1 command each); 0 if the object of the outline was not drawn just before (out of
+ *          the view: see jo_3d_set_model_culling(), or another object drawn after it)
+ *  @remarks Master CPU only. It uses the positions on the screen of the vertices of the object (the drawing before, a
+ *           vertex animation or a pose included): call it right after the drawing. The lines are sorted a little in
+ *           front of the nearest point of the polygon of their edge that faces the camera (over it). The edges with a
+ *           vertex behind the near plane or far out of the screen are not drawn
+ *  @remarks Cost: the facing of each polygon (a cross product), a test per edge, a command per line (the VDP1 draws a
+ *           line about as fast as its length in pixels). The lines take commands of the frame (about a third of the
+ *           polygons of a round object, see JO_VDP1_MAX_COMMANDS): when the frame is full, the last lines are not drawn
+ */
+int                         jo_3d_draw_outline(jo_3d_outline * const outline, const jo_color color, const int thickness);
+
+#endif /* JO_COMPILE_WITH_3D_CEL_SHADING_SUPPORT */
+
 /** @brief Create a four vertices polygon (Quadrilateral shape)
  *  @param quad Address to a jo_3d_quad allocated struct
  *  @param vertices Vertices coords (table of 4 jo_vertice)
@@ -815,6 +912,36 @@ void                                jo_3d_set_mesh_polygon_light(jo_3d_mesh * co
  */
 void                                jo_3d_set_mesh_light(jo_3d_mesh * const mesh, const bool enabled);
 
+#ifdef JO_COMPILE_WITH_3D_SMOOTH_LIGHT_SUPPORT
+
+/** @brief Light a mesh at its vertices: the light of the engine (jo_3d_light()) on each vertex (the mean of the normals of
+ *  its lit polygons), blended over each polygon by the gouraud shading of the VDP1 (a round shape without the steps of a
+ *  level per polygon). Needs JO_COMPILE_WITH_3D_SMOOTH_LIGHT_MODULE = 1 in the makefile
+ *  @param mesh Mesh (its lit polygons: JO_3D_USE_LIGHT, the material option jo_light 1)
+ *  @param enabled true: lit at its vertices, false: one level per polygon again
+ *  @return false if out of memory (12 bytes per point), of gouraud tables or of meshes (16 at most)
+ *  @remarks Each polygon lit with different levels at its vertices takes a gouraud table of the frame (8 bytes of the VRAM
+ *           of the VDP1, 3 sets for the frames in progress): the tables of the polygons of the largest mesh are reserved,
+ *           jo_3d_set_smooth_light_tables() for more (several objects drawn in a frame). Out of tables: one level per polygon
+ *  @remarks Drawn by the C loop (the light of 4 vertices per polygon instead of one: about 3 times the time of the polygons
+ *           of the assembly loop), by both CPUs. With the cel shading, the vertices take the level of their band
+ *           (jo_3d_set_light_bands()): the bands blend over one polygon instead of steps
+ *  @remarks One level per polygon: a matrix that scales the object differently on its axes, the palette lighting
+ *           (jo_3d_set_palette_light()), a polygon with its 4 vertices at the same level, a textured polygon in high
+ *           resolution, a shadow. The polygon data drawn must be the one of the mesh (not jo_3d_model_draw_morph() or
+ *           jo_3d_model_draw_pose()); jo_3d_free_mesh() stops its light at the vertices
+ */
+bool                                jo_3d_set_mesh_smooth_light(const jo_3d_mesh * const mesh, const bool enabled);
+
+/** @brief Gouraud tables for the light at the vertices (see jo_3d_set_mesh_smooth_light()): the polygons lit at their
+ *  vertices that all the objects drawn in a frame can have (both CPUs)
+ *  @param polygons Polygons per frame (only grows: the largest mesh lit at its vertices at least)
+ *  @return false if out of VDP1 VRAM (8 bytes x 3 per polygon)
+ */
+bool                                jo_3d_set_smooth_light_tables(const unsigned int polygons);
+
+#endif
+
 /** @brief Enable/Disable light on the quad
  *  @param quad Address to a jo_3d_quad allocated struct
  *  @param enabled true to enable light support
@@ -902,6 +1029,89 @@ void                                jo_3d_set_mesh_polygon_gouraud(jo_3d_mesh * 
  *  @return Address / 8 of the first table (the table of the polygon i: + i, to change its colors later), 0 if out of memory
  */
 unsigned short                      jo_3d_set_mesh_gouraud(jo_3d_mesh * const mesh, const jo_color * const tables);
+
+#ifdef JO_COMPILE_WITH_3D_FOG_SUPPORT
+/*
+███████╗ ██████╗  ██████╗
+██╔════╝██╔═══██╗██╔════╝
+█████╗  ██║   ██║██║  ███╗
+██╔══╝  ██║   ██║██║   ██║
+██║     ╚██████╔╝╚██████╔╝
+╚═╝      ╚═════╝  ╚═════╝
+
+** Fog of the 3D polygons: each vertex goes toward the color of the fog with its depth (the gouraud shading of the VDP1, 4
+** colors per polygon). A long polygon (the ground) fades along its length, the light of a polygon fades in the fog, and a
+** textured polygon goes toward the fog color from the mean color of its texture: the result is the mix of the two colors,
+** not a color added to the texture. Beyond the end of the fog the polygons can be dropped (the VDP1 doesn't draw them).
+** The polygons of the RGB and 16 colors with a table textures, and of the RGB colors (not the palettes), in the 320 and 352
+** pixels modes (the gouraud shading needs an RGB frame buffer). Not the sprites drawn in 3D (see jo_3d_set_fade_distances())
+** JO_COMPILE_WITH_3D_FOG_MODULE = 1 in the makefile of the game (off: no code of the fog, nothing tested while drawing)
+*/
+
+/** @brief Shape of the fog between its start and its end (see jo_3d_set_fog_curve()) */
+typedef enum
+{
+    JO_3D_FOG_LINEAR = 0,       // As much fog for each unit of distance
+    JO_3D_FOG_SMOOTH,           // Starts and ends softly (no line at the start or at the end)
+    JO_3D_FOG_EXPONENTIAL,      // Thick soon after the start, as a real fog
+    JO_3D_FOG_SQUARED           // Clear long after the start, thick near the end
+}                                   jo_3d_fog_curve;
+
+/** @brief Steps of a curve of the fog (see jo_3d_set_fog_custom_curve()): its values at the start, after each step and at the end */
+# define JO_3D_FOG_CURVE_STEPS              (16)
+# define JO_3D_FOG_CURVE_POINTS             (JO_3D_FOG_CURVE_STEPS + 1)
+/** @brief Fog factor of the color of the fog only (see jo_3d_get_fog_factor()) */
+# define JO_3D_FOG_OPAQUE                   (256)
+/** @brief Polygons in the fog per frame by default (see jo_3d_set_fog()) */
+# define JO_3D_FOG_DEFAULT_POLYGONS         (512)
+
+/** @brief Fog of the 3D polygons
+ *  @param color RGB color of the fog (JO_COLOR_RGB(), JO_COLOR_SATURN_RGB()): the color of the back screen too, often
+ *  (jo_core_init(), or a background of the same color)
+ *  @param start Depth where the fog starts (world units, Q16.16)
+ *  @param end Depth where only the fog is seen (world units, Q16.16, at least 1 unit after start)
+ *  @param max_polygons Polygons in the fog in a frame (both CPUs): each one has a gouraud table in the VDP1 VRAM (8 bytes,
+ *  JO_COMPILE_WITH_DUAL_CPU_SUPPORT: 3 frames of tables, else 2), JO_3D_FOG_DEFAULT_POLYGONS. Beyond, a polygon takes the
+ *  same fog on its 4 vertices, in grey (see jo_3d_get_fog_polygon_count())
+ *  @return false if end < start + 1 unit or out of VDP1 memory (no fog then)
+ *  @remarks The tables are taken in the memory of the sprites the first time (jo_3d_set_fog() again with more polygons
+ *  takes new ones: the old ones are given back if they are the last sprite). The slave CPU takes the fog at jo_3d_slave_begin()
+ *  @remarks The objects with a vertex beyond start are drawn by the C loop (slower than the assembly loop for
+ *  each polygon): a start far enough saves time
+ */
+bool                                jo_3d_set_fog(const jo_color color, const jo_fixed start, const jo_fixed end, const unsigned int max_polygons);
+
+/** @brief Stop the fog (see jo_3d_set_fog()): its gouraud tables stay reserved for the next jo_3d_set_fog() */
+void                                jo_3d_disable_fog(void);
+
+/** @brief Shape of the fog between its start and its end (JO_3D_FOG_LINEAR by default)
+ *  @param curve JO_3D_FOG_LINEAR, JO_3D_FOG_SMOOTH, JO_3D_FOG_EXPONENTIAL or JO_3D_FOG_SQUARED
+ */
+void                                jo_3d_set_fog_curve(const jo_3d_fog_curve curve);
+
+/** @brief Shape of the fog given by its values (see jo_3d_set_fog_curve())
+ *  @param factors JO_3D_FOG_CURVE_POINTS fog factors from the start to the end, each step a 16th of the distance (0: no fog,
+ *  JO_3D_FOG_OPAQUE: the fog color only; a value over JO_3D_FOG_OPAQUE is JO_3D_FOG_OPAQUE)
+ */
+void                                jo_3d_set_fog_custom_curve(const unsigned short factors[JO_3D_FOG_CURVE_POINTS]);
+
+/** @brief Drop the polygons beyond the end of the fog (all their vertices): the VDP1 doesn't draw them (true by default).
+ *  The back of the screen must be of the color of the fog then
+ *  @param enabled true to drop them, false to draw them in the color of the fog
+ */
+void                                jo_3d_set_fog_culling(const bool enabled);
+
+/** @brief Fog factor of a depth (the fog of a sprite, of a screen of the VDP2 at this distance...)
+ *  @param depth Depth (world units, Q16.16)
+ *  @return 0 (no fog) to JO_3D_FOG_OPAQUE (the fog color only), 0 when there is no fog
+ */
+int                                 jo_3d_get_fog_factor(const jo_fixed depth);
+
+/** @brief Polygons that had a gouraud table of the fog in the last frame (both CPUs, see jo_3d_set_fog())
+ *  @return The count: when it reaches the max_polygons of jo_3d_set_fog(), some polygons had a grey fog
+ */
+unsigned int                        jo_3d_get_fog_polygon_count(void);
+#endif /* JO_COMPILE_WITH_3D_FOG_SUPPORT */
 
 /*
  ██████╗ ██████╗ ██╗      ██████╗ ██████╗ ███████╗
@@ -1256,7 +1466,7 @@ static  __jo_force_inline unsigned int       jo_3d_get_mesh_polygon_count(jo_3d_
  */
 static __jo_force_inline void       __jo_poylgon_draw_iterator(jo_node *node)
 {
-    jo_3d_draw((jo_3d_quad * const)node->data.ptr);
+    jo_3d_draw((jo_3d_quad *)node->data.ptr);
 }
 
 /** @brief Draw a list of quadrilateral
@@ -1638,6 +1848,21 @@ bool                                jo_3d_is_sphere_visible(const jo_pos3D_fixed
  *  @return true if a part of the sphere may be in the view (the test is conservative)
  */
 bool                                jo_3d_slave_is_sphere_visible(const jo_pos3D_fixed * const center, const jo_fixed radius, const jo_fixed max_distance);
+
+/** @brief Check if the bounding sphere of an object (in its own space) can be seen with the current matrix in the current
+ *  window: in front of the near plane, nearer than the depth limit of the window (see jo_3d_set_depth_limit()) and in the
+ *  view of its screen around the center of its projection
+ *  @param center Center of the sphere (the space of the object: the current matrix transforms it)
+ *  @param radius Radius (Q16.16, the space of the object: scaled by the largest stretch of the matrix), 0 or less: always seen
+ *  @return true if a part of the sphere may be in the view (the test is conservative)
+ *  @remarks The center transformed, a few products: much less than the vertices of a model. jo_3d_model_draw() calls it (see
+ *           jo_3d_set_model_culling())
+ *  @remarks The rectangle of jo_3d_set_view_rect() is not used (see jo_3d_is_sphere_visible())
+ */
+bool                                jo_3d_is_bounding_sphere_seen(const jo_pos3D_fixed * const center, const jo_fixed radius);
+
+/** @brief jo_3d_is_bounding_sphere_seen() for the slave CPU: its matrix, its window, its projection (see jo_3d_slave_begin()) */
+bool                                jo_3d_slave_is_bounding_sphere_seen(const jo_pos3D_fixed * const center, const jo_fixed radius);
 
 /** @brief A rectangle of the screen (pixels, the edges are in it) */
 typedef struct
@@ -2107,6 +2332,10 @@ bool                                jo_3d_set_mesh_environment(jo_3d_mesh * cons
 bool                                jo_3d_set_mesh_polygon_environment(jo_3d_mesh * const mesh, const unsigned int index);
 
 #endif /* !JO_COMPILE_WITH_3D_SUPPORT */
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* !__JO_3D_H__ */
 

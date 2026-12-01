@@ -35,6 +35,10 @@
 #ifndef __JO_CORE_H__
 # define __JO_CORE_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #ifdef JO_DEBUG
 
 /** @brief Error handling (Internal usage)
@@ -76,6 +80,11 @@ typedef void	(*jo_interrupt_handler)(void);
 typedef void	(*jo_slave_callback)(void);
 
 #endif
+
+/** @brief The entry point of the game: defined by the game, called by the engine (C linkage: a game in C++ defines it
+ *  after including jo/jo.h, without extern "C")
+ */
+void	jo_main(void);
 
 /** @brief Init the engine
  *  @param back_color Default background color (colors.h)
@@ -187,6 +196,43 @@ int     jo_core_master_wait_time(void);
 /** @brief Function of a job of the slave CPU (Internal usage) */
 typedef void	(*jo_slave_job_function)(void *argument);
 
+/** @brief The work of jo_core_split_rows() on rows (lines of a picture, lines of blocks, any list of items)
+ *  @param first_row First row
+ *  @param end_row Row after the last one (first_row == end_row: no row)
+ *  @param data The data given to jo_core_split_rows()
+ */
+typedef void	(*jo_core_rows_function)(const int first_row, const int end_row, void *data);
+
+/** @brief A work shared by the 2 CPUs (see jo_core_split_rows()): keep it from a call to the next (zeroed at the start: the
+ *  first split is the half) */
+typedef struct
+{
+    /** @brief Part of the rows given to the master CPU (x 65536, 0: the half), learned at each call */
+    unsigned int            master_share;
+    /** @brief The time of each CPU on its rows at the last call (ticks of its free running timer: 32 cycles) */
+    unsigned int            master_ticks;
+    unsigned int            slave_ticks;
+    /** @brief The rows of the slave CPU and the work (internal) */
+    int                     slave_first;
+    int                     slave_end;
+    jo_core_rows_function   function;
+    void                    *data;
+}                           jo_core_split;
+
+/** @brief Share a work on rows between the 2 CPUs: the master CPU takes the first rows, the slave CPU the last ones, the
+ *  split moves at each call to give the same time to the 2 CPUs (the time per row of each CPU measured at the last call)
+ *  @param split The state of this work (the same for each call of the same work: zero it once)
+ *  @param function The work on rows (called on each CPU, at the same time: it writes only the data of its rows)
+ *  @param data Given to function
+ *  @param rows Row count
+ *  @remarks Returns when both CPUs are done (jo_core_wait_for_slave(): the master CPU reads the data written by the slave
+ *  CPU). The slave CPU purges its cache before its rows: it reads the data written by the master CPU before the call
+ *  @remarks Without the slave CPU (it didn't start), the master CPU does all the rows
+ *  @remarks For a work whose cost moves slowly (a software renderer, a video decoder, a 2D effect drawn by the CPU): a
+ *  sudden change of the cost of some rows is balanced at the next call
+ */
+void    jo_core_split_rows(jo_core_split * const split, const jo_core_rows_function function, void *data, const int rows);
+
 #endif
 
 /** @brief Disable reset button
@@ -250,6 +296,9 @@ extern __jo_screen_mode     __jo_screen;
  *  @remarks 320 and 640 pixels use the 26.8 MHz clock, 352 and 704 pixels the 28.6 MHz clock: the clock is chosen at the
  *  start by JO_SCREEN_WIDTH (makefile) and the width can only change inside its family (false otherwise)
  *  @remarks The windows (jo_3d_window()) and the VDP2 windows (jo_vdp2_set_window()) are reset to the whole screen
+ *  @remarks The screen is black during 4 fields. The VDP2 registers set in the frame before the change (a color filter
+ *  black for a loading, the screens displayed) are applied with it, not with the image of the frame: the frame buffer of
+ *  the VDP1 keeps the images of the previous mode until the next image is drawn
  */
 bool    jo_core_set_screen_resolution(const int width, const int height);
 
@@ -361,7 +410,7 @@ void                jo_dump_vdp2_registers(void);
  */
 static  __jo_force_inline char * jo_get_last_error(void)
 {
-    return ("");
+    return ((char *)"");
 }
 
 #endif
@@ -441,6 +490,10 @@ static  __jo_force_inline unsigned int  jo_core_get_late_frame_count(void)
 {
     return (__jo_core_late_frames);
 }
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* !__JO_CORE_H__ */
 

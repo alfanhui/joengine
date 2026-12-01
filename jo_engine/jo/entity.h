@@ -45,6 +45,10 @@
 #ifndef __JO_ENTITY_H__
 # define __JO_ENTITY_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #if defined(JO_COMPILE_WITH_FS_SUPPORT) && defined(JO_COMPILE_WITH_3D_SUPPORT)
 
 # include "level.h"
@@ -489,6 +493,10 @@ bool                                jo_actor_is_done(const jo_entity * const ent
 bool                                jo_actor_is_playing(const jo_entity * const entity, const char * const name);
 
 #endif /* !JO_COMPILE_WITH_FS_SUPPORT && JO_COMPILE_WITH_3D_SUPPORT */
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* !__JO_ENTITY_H__ */
 

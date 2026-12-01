@@ -90,6 +90,10 @@
 #ifndef __JO_MODEL_H__
 # define __JO_MODEL_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #ifdef JO_COMPILE_WITH_3D_SUPPORT
 
 /** @brief Version of the JOM files read by this engine */
@@ -406,6 +410,19 @@ void                                        jo_3d_model_pool_free(jo_3d_model_po
  */
 jo_3d_model                                 *jo_3d_load_model(const char * const filename);
 
+#ifdef JO_COMPILE_WITH_3D_SMOOTH_LIGHT_SUPPORT
+/** @brief Light a model at its vertices: a round shape without the steps of a level of light per polygon (see
+ *  jo_3d_set_mesh_smooth_light(), JO_COMPILE_WITH_3D_SMOOTH_LIGHT_MODULE = 1 in the makefile)
+ *  @param model Model drawn by jo_3d_model_draw() (not its vertex animations or its poses)
+ *  @param enabled true: lit at its vertices, false: one level per polygon again
+ *  @return false if out of memory, of gouraud tables or of meshes
+ */
+static  __jo_force_inline bool              jo_3d_model_set_smooth_light(const jo_3d_model * const model, const bool enabled)
+{
+    return (jo_3d_set_mesh_smooth_light(model->mesh, enabled));
+}
+#endif
+
 /** @brief The next models created or loaded get a gouraud table per polygon, in the order of the polygons (default: the
  *  polygons with the same 4 colors share a table): for a model whose tables the game writes again polygon by polygon (the
  *  light on a car)
@@ -619,9 +636,34 @@ void                                        jo_3d_morph_normal(const int index, 
  */
 bool                                        jo_3d_model_use_fast_memory(jo_3d_model * const model);
 
+/** @brief jo_3d_model_draw() skips the models whose bounding sphere can't be seen (see jo_3d_model_is_seen())
+ *  @param enabled true by default; false: every model is drawn (its vertices transformed, its polygons tested)
+ *  @remarks A model out of the view costs the test of its sphere instead of all its vertices and polygons. The game that tests
+ *           its models itself (jo_3d_is_sphere_visible()) gains nothing: drawn with jo_3d_mesh_draw(), its models are not tested
+ */
+void                                        jo_3d_set_model_culling(const bool enabled);
+
+/** @brief Check if the bounding sphere of a model (see jo_3d_model) can be seen with the current matrix in the current
+ *  window (see jo_3d_is_bounding_sphere_seen())
+ *  @param model Model
+ *  @return true if it may be seen, or if the culling is disabled (see jo_3d_set_model_culling())
+ *  @remarks The sphere of the model in the pose of the OBJ: a pose or a vertex animation can go beyond it (test them with a
+ *           bigger sphere: jo_3d_is_bounding_sphere_seen())
+ */
+bool                                        jo_3d_model_is_seen(const jo_3d_model * const model);
+
+/** @brief The models created from now on get a copy of the vertex indexes of their polygons (see
+ *  jo_3d_set_polygon_indexes()): 8 bytes per polygon, fewer cache misses for the polygons drawn often (the track of a
+ *  racing game, the rooms of a level)
+ *  @param enabled false by default (the memory); a model that doesn't get it (out of memory) reads the indexes of its
+ *         polygons, as before
+ */
+void                                        jo_3d_set_model_polygon_indexes(const bool enabled);
+
 /** @brief Draw a model with the current matrix
  *  @param model Model
  *  @remarks A model with a skeleton is drawn in the pose of the OBJ (see jo_3d_model_draw_pose())
+ *  @remarks Not drawn if its bounding sphere can't be seen (see jo_3d_set_model_culling())
  */
 static  __jo_force_inline void              jo_3d_model_draw(const jo_3d_model * const model)
 {
@@ -632,6 +674,8 @@ static  __jo_force_inline void              jo_3d_model_draw(const jo_3d_model *
         return;
     }
 #endif
+    if (!jo_3d_model_is_seen(model))
+        return;
     if (model->bone_count > 0)
         jo_3d_model_draw_pose(model, JO_NULL, JO_NULL, JO_NULL);
     else
@@ -639,6 +683,10 @@ static  __jo_force_inline void              jo_3d_model_draw(const jo_3d_model *
 }
 
 #endif /* !JO_COMPILE_WITH_3D_SUPPORT */
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* !__JO_MODEL_H__ */
 

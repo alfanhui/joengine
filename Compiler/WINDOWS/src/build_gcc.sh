@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# Build of the Windows sh-elf-gcc of the Jo Engine (GCC 8.4.0, C, link time optimization)
+# Build of the Windows sh-elf-gcc of the Jo Engine (GCC 8.4.0, C and C++, link time optimization)
 #
 # Runs on Linux (Ubuntu 24.04): a "Canadian cross" build, the compiler runs on Windows (i686-w64-mingw32, 32 bits,
 # no DLL needed) and makes code for the Saturn (sh-elf, SH-2).
@@ -19,6 +19,7 @@
 # Usage: build_gcc.sh <directory of the sources> <work directory>
 #   sources: gcc-8.4.0/, gmp-6.3.0+dfsg/, mpfr4-4.2.1/, mpclib3-1.3.1/, binutils-2.42/
 #   output: <work>/windows (the files to copy into Compiler/WINDOWS)
+# The C++ standard library is built with the newlib of the engine (Compiler/WINDOWS/sh-elf: run this script from there)
 #
 set -e
 SRC=$(realpath "$1")
@@ -50,7 +51,7 @@ mkdir -p binutils-linux && cd binutils-linux
 "$SRC/binutils-2.42/configure" --target=$TARGET --prefix="$LINUX" --disable-nls --disable-werror --disable-gdb --disable-sim
 make -j$JOBS && make install
 cd .. && mkdir -p gcc-linux && cd gcc-linux
-"$SRC/gcc-8.4.0/configure" --target=$TARGET --prefix="$LINUX" --enable-languages=c --disable-nls --disable-libssp \
+"$SRC/gcc-8.4.0/configure" --target=$TARGET --prefix="$LINUX" --enable-languages=c,c++ --disable-nls --disable-libssp \
     --without-headers --with-newlib --enable-lto --disable-multilib --with-cpu=m2 \
     CFLAGS="-O2 -std=gnu11 -fcommon" CXXFLAGS="-O2 -std=gnu++14"
 make -j$JOBS all-gcc all-target-libgcc && make install-gcc install-target-libgcc
@@ -60,7 +61,7 @@ export PATH="$LINUX/bin:$PATH"
 # 3. gcc for Windows
 mkdir -p gcc-windows && cd gcc-windows
 "$SRC/gcc-8.4.0/configure" --build=x86_64-linux-gnu --host=$HOST --target=$TARGET --prefix=/jo \
-    --enable-languages=c,lto --disable-nls --disable-libssp --without-headers --with-newlib --enable-lto \
+    --enable-languages=c,c++,lto --disable-nls --disable-libssp --without-headers --with-newlib --enable-lto \
     --disable-multilib --with-cpu=m2 --with-gmp="$DEPS" --with-mpfr="$DEPS" --with-mpc="$DEPS" --disable-win32-registry \
     --with-gnu-ld --with-gnu-as LDFLAGS="-static -static-libgcc -static-libstdc++" CXXFLAGS="-O2 -std=gnu++14"
 # The linker of the Jo Engine supports the plugins (binutils 2.34): the driver passes the LTO plugin to the linker.
@@ -80,10 +81,29 @@ cd ..
 OUT=$WORK/windows
 rm -rf "$OUT" && mkdir -p "$OUT/bin" "$OUT/libexec/gcc/$TARGET/8.4.0" "$OUT/lib/gcc/$TARGET/8.4.0"
 $HOST-strip -o "$OUT/bin/sh-elf-gcc.exe" gcc-windows/gcc/xgcc.exe
-for f in cc1 lto1 lto-wrapper collect2; do
+for f in cc1 cc1plus lto1 lto-wrapper collect2; do
     $HOST-strip -o "$OUT/libexec/gcc/$TARGET/8.4.0/$f.exe" gcc-windows/gcc/$f.exe
 done
 cp lto-plugin/.libs/liblto_plugin-0.dll "$OUT/libexec/gcc/$TARGET/8.4.0/"
 cp -r "$LINUX/lib/gcc/$TARGET/8.4.0/include" "$LINUX/lib/gcc/$TARGET/8.4.0/include-fixed" \
       "$LINUX/lib/gcc/$TARGET/8.4.0/libgcc.a" "$LINUX/lib/gcc/$TARGET/8.4.0/libgcc-Os-4-200.a" "$OUT/lib/gcc/$TARGET/8.4.0/"
+
+# 5. The C++ standard library (libstdc++: the templates of <vector>, <algorithm>...), built with the newlib headers and
+#    libc.a of the engine, without the folders of headers that a Saturn game doesn't use
+JO_WINDOWS=$(dirname "$(realpath "$0")")/..
+mkdir -p "$LINUX/$TARGET/include" "$LINUX/$TARGET/lib"
+cp -r "$JO_WINDOWS/$TARGET/include/." "$LINUX/$TARGET/include/"
+cp "$JO_WINDOWS/$TARGET/lib/libc.a" "$LINUX/$TARGET/lib/"
+cd "$WORK/build" && rm -rf libstdcxx && mkdir libstdcxx && cd libstdcxx
+"$SRC/gcc-8.4.0/libstdc++-v3/configure" --host=$TARGET --build=x86_64-linux-gnu --prefix="$WORK/libstdcxx" \
+    --disable-shared --disable-multilib --disable-nls --with-newlib --disable-libstdcxx-pch --disable-libstdcxx-verbose \
+    --disable-libstdcxx-threads --disable-libstdcxx-filesystem-ts --enable-libstdcxx-allocator=new \
+    CC=$TARGET-gcc CXX=$TARGET-g++ AR=$TARGET-ar RANLIB=$TARGET-ranlib CFLAGS="-O2" CXXFLAGS="-O2 -ffunction-sections -fdata-sections"
+make -j$JOBS && make install
+mkdir -p "$OUT/$TARGET/include/c++" "$OUT/$TARGET/lib"
+cp -r "$WORK/libstdcxx/include/c++/8.4.0" "$OUT/$TARGET/include/c++/"
+for d in ext/pb_ds profile parallel tr2 decimal experimental; do
+    rm -rf "$OUT/$TARGET/include/c++/8.4.0/$d"
+done
+find "$WORK/libstdcxx/lib" -name libstdc++.a -exec cp {} "$OUT/$TARGET/lib/" \;
 echo "Done: $OUT"

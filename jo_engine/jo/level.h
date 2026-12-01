@@ -39,6 +39,10 @@
 #ifndef __JO_LEVEL_H__
 # define __JO_LEVEL_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #ifdef JO_COMPILE_WITH_FS_SUPPORT
 
 # include "level_format.h"
@@ -189,6 +193,10 @@ bool                                jo_level_add_textures8(jo_level * const leve
                                                            int * const sprite_ids);
 
 #endif /* !JO_COMPILE_WITH_FS_SUPPORT */
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* !__JO_LEVEL_H__ */
 
