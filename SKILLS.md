@@ -127,8 +127,20 @@ bitten us more than once.
   To read generated SH-2 code, run `sh-elf-gcc ... -S` with those flags (objdump.exe doesn't run).
 - E2E in Docker (works with the laptop lid shut): `tests\e2e\run_e2e.ps1 -Steps name.steps`.
   - Boot takes ~15-17 s (`wait 17`); presses sent earlier are lost.
+  - Since 2026-11-29 jo's logo plays first (makefile `BOOT_LOGO`, ~12 to 16 s from power on), then
+    the game loads with the screen black: an arena film's `wait_boot` is up ~4 s later than it was.
+    A booted-on-foot build (every `wait_up` film) and the bench have no logo.
+  - `run_e2e.ps1` only rebuilds when a boot setting the film asks for differs from the build: a
+    makefile switch you changed by hand (or a build you made for a test) is what the film runs on.
+  - Reordering the pause menu means every film's presses: the cursor stays where it was between
+    pauses, so a film's L and R mean different lines. Replay each film's cursor under the old order
+    and write the same switches under the new one (done 2026-11-29); only presses while paused
+    count (the CD panel takes L and R too).
   - Keys: `up/down/left/right`, `a b c x y z l r start`; `press b 6` repeats; `hold up 3`;
     `keydown up` ... `keyup up` holds a button while other steps (shots) run.
+  - **`tests/build/e2e` keeps every film's shots**: a contact sheet made with a glob (`bus_*.png`)
+    picked up another film's `bus_0.png`... and showed the city "mid-ride". List the shots by
+    the film's own names (`bus_0[1-9].png bus_1[0-9].png`).
   - Boot time varies (14.6 s to 17+ s, slower just after Docker restarts): a fixed `wait` before
     the first press loses presses. Start scripts with `wait_boot` (run.sh polls the screen for
     the floor's dark navy; the BIOS's Saturn globe is grey and fooled a looser colour test).
@@ -153,7 +165,21 @@ bitten us more than once.
     ~0.7-1.1 s after the third; the flight down passes over it as the walls rise. Pitching the
     debug camera by hand (`hold c`) gave a useless shot. To see a later round:
     `tests\e2e\film_round.ps1 -Round N [-Steps x.steps]` (builds with `BOOT_ROUND` flipped,
-    films, makes a sheet, puts it back).
+    films, makes a sheet, puts it back). **It deletes every loose `.png` in `tests/build/e2e`
+    first** (sheets kept): run it last in a batch of films, or look at the others' shots before
+    (2026-11-28: a bench and four films' shots lost that way, run again).
+  - **Films must have LF line endings.** A `.steps` file written by Python on Windows in text mode
+    gets CRLF, and `run.sh` in the container stops at its first line with `unknown step: wait_up`
+    (it read `wait_up\r`). Write with `newline=''`, or `sed -i 's/\r$//'` after (2026-11-29).
+  - **"Jump to" jumps at every R press**, and the value stays where it was after a jump: a second
+    `press r 3` from CD hub is three jumps, and presses made while the city reloads (from the CD
+    room) are lost, so it lands somewhere else. Set pause-menu switches before the first jump, or
+    make a second film (`buses_wireframe.steps`, 2026-11-29).
+  - **A film can be made by a unit test**: `cd_solve.steps`' presses come from
+    `tests/test_cd_puzzle.c` (`the_film_plays_it_through`), which plays the solver on the real
+    panel and checks the film's lines between two markers; when they differ it writes the right
+    film to `tests/build/cd_solve.steps` to copy over. A solver's search that calls the same
+    press code must switch the recording off (the jug search filmed its tries: 576 lines).
   - `run.sh` reads `BOOT_SCENE` from `src/features.h`, so `skip_prologue` (to play) and `start_intro`
     (to the opening flight) work whichever part the game boots into. A new prologue script starts
     `wait_boot`, then `start_intro`.
@@ -301,6 +327,10 @@ bitten us more than once.
   other inside one slave job, never by the master meanwhile; anything that takes from a counter the
   master also uses (object_fog_quad's tables) worked out by the master first and handed over.
   `slave_draw_mesh_placed_here` places a mesh with whichever CPU's matrix runs the job.
+- **A room seen from inside needs no sorting for its shell** (2026-11-25, the CD block's room): from
+  inside a convex box no face of it covers another, so floor, walls and ceiling go in any order.
+  Sort the shell by its farthest point (JO_3D_SORT_MAX) and what stands in the room by its nearest
+  (JO_3D_SORT_MIN), and stop the floor and walls where furniture meets them (no face laid on another).
 - **Every face costs ~0.8% of a frame at 60 fps** (clip, jo's transform, its sort): an orange strip on
   every roof edge within 2000 was 29 faces more looking out from the hub, cpu 108% to 131%. Within
   1000, 2 more. Count faces before adding a decoration to every box; fade it in by distance.
@@ -319,12 +349,18 @@ bitten us more than once.
   level.c checks `grey_city_order` against it when the boxes are listed (a `jo_core_error` if they differ).
 - **MSVC's C has no `_Static_assert`**: code the PC tests build (src/game) uses `typedef char
   name[cond ? 1 : -1];`. level.c (Saturn only) can use `_Static_assert`.
+- **The PC tests build with warnings as errors (MSVC)**: `CHECK(SOME_CONSTANT != 0)` fails to compile
+  (C4127, a constant condition). Check the value where it's used instead (`d.p.value[...] != CONSTANT`).
+- **A puzzle's rules: search them before choosing numbers** (the CD block, 2026-11-25): a small
+  breadth-first search in Python over the puzzle's states finds the fewest presses and the
+  impossible rules (C2 dumping itself whenever it was over the power made the power unreachable),
+  then the C tests search the same through the real code (`tests/test_cd_puzzle.c`).
 - **SG-9's depth limit** (`jo_3d_set_depth_limit`): set before the first polygon of the frame (the slave
   starts drawing as soon as a mesh is handed over), in jo's units (world >> 2), and back to -1 before the
   mirror and the HUD: jo tests sprites against it too. A covering wall must be deeper than the near plane
   at every corner, or it isn't drawn and only VDP2 shows. The hole check can't see that: read the shots.
 - **The pause menu's Wireframe** (last line, after Jump to): `jo_3d_set_wireframe` live, no build of its own.
-- **The pause menu's Freeze view** (last line, L ten times; 2026-11-25): paused, the debug camera draws only what your own view sent the frame you paused, cut where it was cut (level.c, `level_view_begin` keeps the frustum). Fly up and back (B + up, then down, C + down to look) to see work spent behind you or behind towers; R again shows everything for comparison, and the debug line's `poly` gives both counts. Film `freeze_view.steps`. Only what goes through `level_view` (the city, the corridor, the sky): the arena's walls and trails cull by their own rules.
+- **The pause menu's Freeze view** (L seven times since 2026-11-29; 2026-11-25): paused, the debug camera draws only what your own view sent the frame you paused, cut where it was cut (level.c, `level_view_begin` keeps the frustum). Fly up and back (B + up, then down, C + down to look) to see work spent behind you or behind towers; R again shows everything for comparison, and the debug line's `poly` gives both counts. Film `freeze_view.steps`. Only what goes through `level_view` (the city, the corridor, the sky): the arena's walls and trails cull by their own rules.
 - **jo's Logos/ folder** has the author's logos (logo-mark.png 240x160, ~2900 colours; 16 is close). jo
   has no splash screen; none's been asked for upstream (searched 2026-11-18).
 - **Upstream's optional low Work RAM code** (`JO_COMPILE_WITH_LOW_WORK_RAM_CODE`, 2026-11): off here.
@@ -377,8 +413,9 @@ bitten us more than once.
   not changed until it's waited for, and only its own output. Every function it calls that writes takes
   the mesh to write to (no global `grey_out` on the slave). A flag the master sets (the stairs' profile)
   is read only after an index test that a city box never passes.
-- **Get somewhere fast to test it** (2026-11-17): the pause menu's last line, "Jump to" (START,
-  L six times, R for each place; `game/jumps.h`). It works from the opening and the race too (it
+- **Get somewhere fast to test it** (2026-11-17): the pause menu's first line, "Jump to" (START,
+  R for each place; `game/jumps.h`; first since 2026-11-29, when every film's presses were
+  rewritten for the new order by replaying the menu's cursor). It works from the opening and the race too (it
   boots on foot first), so a film can `wait_boot`, then jump, with no `boot_at` rebuild.
   `jumps.steps` shows the presses.
 - **Is it this feature's frames?** Run `bench.steps` twice, once with the feature's own switch off
@@ -421,6 +458,17 @@ bitten us more than once.
   (scripts are disabled by policy when called with `&`).
 - Don't edit files with PowerShell's `Set-Content -Encoding utf8`: Windows PowerShell 5.1 adds a
   byte-order mark (it did to main.c). Flip a `#define` for a test build with `sed -i` in Bash.
+- A Python heredoc in the Bash tool turned `\n` in a C string into a real newline again
+  (2026-11-28, twice): for C text with escapes, use the Edit tool.
+- In the Bash tool `python3` is Windows' Store alias ("Python was not found"): run `python`.
+- Splicing a file between two markers: find the end marker *after* the start
+  (`s.index(end, start)`). A forward declaration matched first and the splice duplicated 1,500
+  lines of level.c (2026-11-28; undone by rebuilding it from the damaged copy). Check the diff's
+  size after any scripted edit.
+- The unit tests from PowerShell: `& Projects\circuit-breaker\tests\run_tests.bat` (full path). `cmd /c run_tests.bat`
+  from the tests folder said "not recognized".
+- E2E shots are palette PNGs of 4 bits a pixel, and there's no Pillow: a contact sheet in Python
+  has to unpack the low bit depth (a scratch decoder that assumed 8 bits failed).
 - Many files are CRLF. Edit with Python reading `newline=''` and writing the same line ending
   back, or use the Edit tool.
 - Debug readouts: a temporary `jo_printf` line marked `// TEMPORARY TEST`, then grep for that
@@ -434,6 +482,15 @@ bitten us more than once.
 
 ## Saturn / SGL / jo facts that cost time
 
+- **Never display a VDP2 screen you haven't set up** (2026-11-26): jo's master since the
+  2026-11 merge sets NBG1's bitmap up only on its first drawing, so `GAME_SCREENS` with NBG1 in it
+  displayed a screen with no map: VDP2 reads its pattern names from address 0 (bank A0). Behind
+  the floor jo's check skips A0 (RBG0's bank), but the CD room's glows hide RBG0 and map in B0:
+  `jo_vdp2_check_pattern_name_banks()` stopped the game, "VDP2 maps in A0 and B0", on the lift.
+  **The films missed it**: they boot past the intro's terminal, the only place that calls
+  `jo_set_displayed_screens(GAME_SCREENS)`. To test a path the films skip, put the call it makes
+  in a temporary build (here, after `init_3d_planes()`) and film the same steps with and without
+  the fix.
 - **jo-engine 2026 has no SGL** (circuit-breaker moved on 2026-11-08, branch
   `feature/jo-engine-2026`). Notes below that name SGL are history unless they say otherwise.
   What took finding out:
@@ -708,10 +765,10 @@ bitten us more than once.
   After an engine move, re-check every value whose units the old API defined.
 - **The build's switches are in `src/features.h`** (since 2026-11-14): boot (`BOOT_SCENE`,
   `BOOT_ROUND`, `BOOT_ON_FOOT`, `BOOT_AT_HUB`), what's drawn (`SHOW_SKY`, `FLOOR_FOG`,
-  `WALL_TRAIL_FOG`, `CYCLE_SHAPE`, `CITY_SIDES_TO_BOARD`), sound (`SFX_ON`) and debug
-  (`SHOW_FLIGHT_DEBUG`). The film scripts read and set lines there. To flip one for a test build,
+  `WALL_TRAIL_FOG`, `CITY_WALLS`, `CITY_SIDES_TO_BOARD`), sound (`SFX_ON`) and debug
+  (`SHOW_DEBUG_TEXT`). The film scripts read and set lines there. To flip one for a test build,
   `sed -i` in Bash, never PowerShell's `Set-Content` (a byte-order mark); and in a Python
-  heredoc, a Windows path's `` is a form feed: write the script to a file, or build the
+  heredoc, a Windows path's `\f` is a form feed: write the script to a file, or build the
   bytes.
 - **Some switches are also live, in the pause menu** (START; `src/game/settings.h`): debug text,
   flight text, sound, cycle shape, city sides, no termination. For those, features.h is only the
@@ -827,6 +884,241 @@ bitten us more than once.
   records `/out/sound.wav` (Mednafen `-soundrecord`, SDL's dummy audio). The WAV header's sizes
   are left 0 when Mednafen is killed: read the data from byte 44 (stereo, 16-bit, 48 kHz).
   Mednafen won't overwrite an old recording; run.sh deletes it first.
+  To find a sound in it: the recording runs from boot (~45 s of it before `wait_up` is done), so
+  what the film's steps play is at the end. Print the RMS of each 20 ms (960 frames, left channel)
+  over the last few seconds: a strike is a jump to thousands, a loop a repeating pattern.
+- In a film, looking up or down (Y / B on foot) lasts only while it's held: the view springs back
+  when it's let go. `hold y` then `shot` shoots it level again: `keydown y`, `wait`, `shot`, `keyup y`.
+- **Light for a mesh rebuilt each frame: its flat colours.** The CD block room is cut to the view
+  every frame, so choosing each face's colour by a light's level (`jo_color_mix` of a dark and a lit
+  one) costs nothing on VDP1. jo's point lights (`light.h`) light static meshes, once per corner, and
+  Gouraud costs VDP1 time on big near faces; the colour offset dims the text too. Split the faces
+  where two lights' areas meet (bays), so each takes its own light (`level_cd_room_draw`).
+- **jo's glows take their sizes in the matrix's units.** A glow's position goes through the current
+  matrix; its radius, width and height don't. Our world matrix is at 1 / VIEW_WORLD_SCALE (4): shrink
+  the sizes by the same, or each glow is 4 times too big. And they hide RBG0 (bank B0) while on: turn
+  them off every frame they're not wanted, before the floor's drawn (`level_cd_room_glows_off`).
+- **The CD block room's `out` runs right to left as you face its panel** (city_hub_point): a layout
+  written left to right came out mirrored. Place things on a wall by where they are as you look
+  at them, and convert at the draw (cd_panel's `x`, drawn at out = -x).
+- **On foot the view's ~81 degrees wide, not 90**: from 260 away a 320-wide window took 230 of 320
+  pixels. For "what fits on screen from here", ~1.7 x the distance. And from the eye (68 up) a desk
+  45 up and 170+ away is edge on: put what must be read on an upright face.
+- **What you see of your own body, looking down** (2026-11-30): the view's bottom edge is 64 degrees under
+  the eye at the full look down (35 + the screen's 29). Kneeling (eye 40) the knees and a hand on the floor
+  are nearer vertical than that: only floor showed. A pose meant to be seen needs a joint under 64 degrees
+  (test_body.c checks the kneel's hand: `below * 1000 < 2050 * ahead`).
+- **`src/input.c` can have CRLF line endings in the checkout** while the others are LF: a Python edit with
+  `newline=''` then matches nothing. Normalise to `
+`, edit, write back as it was.
+- **A character with a skeleton, made in Python** (Zhou, 2026-11-30): `tools/make_zhou.py` writes an
+  OBJ (one `g` group per bone, each group's `v` lines then its faces; a face may use the group
+  before's points: that's jo's skin at a joint) and a `--skeleton` JSON for jo_model.py. A chain
+  (cloth) segment's bottom row belongs to that segment, so its group has faces: a group with
+  points and no faces is "no group" to the converter. Bones turn X, then Y, then Z of the parent
+  (R = Rz Ry Rx), about their pivots. Turn each face by comparing its Newell normal with its points'
+  normals: then no part comes out inside out. `tools/zhou_view.py` poses it as jo does, on the PC.
+- **Baking a skeleton animation for jo: check it as jo plays it** (Zhou, 2026-11-30). jo interpolates each
+  key's X/Y/Z angles in a straight line and the root in a straight line: exact at the keys, off between
+  them. `tools/make_zhou.py` replays its keys that way at 60 Hz and fails on a planted foot moving or a
+  cloth bone snapping. What made feet slide: targets out of the leg's reach (sink the hips: every pose
+  goes through `reach`), legs held straight (keep them to 94 %: a straight leg swings its knee far for a
+  small move), a pivot interpolated in a straight line (turn about the heel or ball), a knee or elbow
+  direction switched from "default" to given (store it explicitly so it blends), and one turn's two
+  sets of Euler angles (keep the set nearest the last key). Cloth: turn segments by the smallest
+  rotation from the parent, not by a chosen width axis (it flipped).
+- **jo lights a textured polygon from both sides** (3d.c, jo_3d_apply_light): turned from the lamp it's
+  lit as if facing it. For a backlit figure keep the cloth untextured (lit properly) and shade it with
+  baked vertex colours (OBJ `v x y z r g b`: gouraud, 0.516 = unchanged; only darken, VDP1 wraps a
+  gouraud over 31). An MTL name can't hold `#` (a comment). jo_model.py takes `.BIN` textures (`<HH`
+  w, h, then RGB555 little-endian) without Pillow. `jo_3d_free_model` keeps a model's sprites and
+  gouraud tables: free them with `jo_3d_model_free_textures_from(jo_sprite_count() before loading)`.
+- **A textured, lit polygon in jo can only brighten** (3d.c, jo_3d_apply_light: its level is never
+  below neutral, and its gouraud table is replaced by the light's): a painted face glows when he turns
+  from the lamp, and baked vertex shade on it is lost. Faces at a figure's distance: sculpted rings
+  placed where the marks begin and end, the marks (eyes, brows, mouth) polygons of their own colour
+  with their own points (jo merges points at one place, but a polygon's corners keep their gouraud).
+  **jo's light adds the same to every channel**: a dark eye lit comes out grey; `jo_light 0` for the
+  dark marks keeps them dark (the skin round them still darkens in shadow).
+- **One bone curls a hand** (2026-12-01): jo has 32 bones; one per hand for the four fingers, joined to
+  the palm with a ring at the knuckles, folded ~160 degrees, reads as a fist; jo's skin rounds the
+  bend. A flat hand shows its roll, so the forearm's twist is keyed too (`make_zhou.py`, `palm_twist`).
+  `tools/zhou_view.py` draws the corner gouraud and `--hand r|l`, `--zoom`: look there before a film.
+- **jo's skin is by distance from the pivot** (jo_model.py `skin_points`: up to half the parent's
+  bone at the pivot, a smooth step to nothing at the radius). A ring round a limb has its points a
+  limb's radius from the pivot, so a radius near the limb's barely bends it; each skinned point costs
+  a second transform (Zhou: 142 points at 3.5, 325 at 6.0, CPU +10 %).
+- **A character's body from an open base mesh** (2026-12-01): OpenGameArt has CC0 low-poly humans
+  with direct downloads (Sketchfab needs a signed-in account; Blender Studio's page a bot check).
+  Blender 4.4 is installed: `blender -b --disable-autoexec FILE.blend --python SCRIPT -- OUT.obj`.
+  Pose it onto the rig on the PC (`tools/zhou_base.py`), not the rig onto it. Modellers' quads are
+  rarely flat: VDP1 needs them flat (jo_model.py cuts each one over 0.15 in two); planarize them
+  (each twisted quad's corners toward its best plane, all together, many passes).
+- **Clothes on a low-poly character: the body's own polygons**, never a second mesh over it
+  (2026-12-01; Polycount, SS3D, Naverz all say so: replace or hide what clothes cover). On VDP1 it
+  matters more: no z-buffer, so two skins one over the other flicker in the sort. Colour the body's
+  polygons (each colour's edge on an edge loop: a wrist, a waist), move them out a little along their
+  normals, smooth away the muscles (Taubin). Zhou's sort check went from 49 failing views of 96 to 1.
+  Only small details lie over it (frog buttons, eyes, brows: `jo_sort min` quads, flat).
+  - A base mesh's eye socket is a fan of quads round a point: coloured dark, it reads as an X. Lay
+    an eye of its own over it instead.
+  - A face whose group comes before one of its points' group: jo_model.py says "index N out of
+    range". Put each face in the group of its last declared point.
+- **MakeHuman in Blender (MPFB 2), for characters** (2026-12-02): installed from Blender's own
+  extension site without admin: `blender -b --online-mode -c extension sync`, then
+  `... -c extension install mpfb --enable` (`--online-mode` once: Blender's online access is off in
+  its preferences). Its low-poly bodies aren't in the extension: MakeHuman's system asset pack
+  (`makehuman_system_assets_cc0.zip`, 268 MB, CC0; files.makehumancommunity.org didn't resolve,
+  `files2.` did), unzipped into `%APPDATA%\Blender Foundation\Blender\4.4\extensions\.user\blender_org\mpfb\data`.
+  `proxy741`: 730 quads, 741 points, every body the same topology (only the sliders' shapes differ);
+  rest pose an A-pose, metres, Z up. Its `game_engine` rig: 53 bones (pelvis, spine_01-03, neck_01,
+  head, clavicle, upperarm, lowerarm, hand, 3 joints a finger, thigh, calf, foot, ball). Scripted
+  from Python: `HumanService.create_human(macro_detail_dict=...)`, `add_builtin_rig(base,
+  'game_engine')`, `add_mhclo_asset(proxy, base, asset_type='Proxymeshes', material_type='NONE')`,
+  the proxy's evaluated mesh (`tools/mpfb_make.py`).
+  - **Blender to jo's axes is a turn, not a mirror**: (x, y, z) = (-X, Z, Y) has determinant +1,
+    so a face's corners keep their order. Reversing them (thinking it a mirror) turned Zhou inside
+    out: `--check-sort` and a front view showed the inside of his back.
+  - MakeHuman's low-poly body has holes for the eyes and the mouth (its eyes and teeth are other
+    meshes): close them, and orient each new face by its neighbours' edges (walked the other way
+    round), not by a direction: the mouth's slit is too thin to have one.
+  - proxy741's forearm is one ring of quads from the elbow to the wrist: a colour edge there (a
+    cuff) needs a ring cut (`bmesh.ops.bisect_plane`), and the cut's points get blended weights
+    (they went with the hand: give them to the forearm).
+  - Docker Desktop not running makes every E2E film "pass" with no shots: check the shots' times.
+  - **A shoulder bone** (MakeHuman's clavicle, `sh_r`/`sh_l`) that shrugs with the arm fixed the
+    crease of an arm raised round the head: up only (following the arm forward too creased the
+    upper chest), 30 % of the arm's rise, 30 degrees at most (`character.py`, `shrug`). The clavicle
+    weighs little: points of the chest's with 0.2 or more on it go with it (13 a side; 0.25 gave 9
+    and 8). Cost: CPU ~6-8 points more for the form (two bones, their skinned points).
+  - **Joint rings:** jo moves a point by one bone, so a ring of points round a hinge (elbow, wrist,
+    knuckles, knee, ankle) is decided whole by its mean weight, never point by point (that split
+    rings and his sides). Not at the shoulder, the hip or the spine: their weights spread over many
+    bones, and the rule there took the pelvis onto the thighs (jo_model.py: "bone hips: no group
+    hips in the OBJ": a bone left with no polygon).
+  - **Blender actions to jo** (`tools/zhou_mh/actions.py`): each bone's turn from the export's rest
+    pose, `pose_bone.matrix` (armature space) times the rest's inverse, in his axes (`C R C^T`,
+    C = Blender to his), sampled at the game's 20 keys a second with `scene.frame_set(int, subframe)`;
+    the root is the pelvis's move. `character.blender_animation` hands them to `keys_from` as the
+    stances' samples are. A Blender script run with `--python` has `__name__ == '__main__'`: guard the
+    work so another script can import its functions.
+  - Python heredocs in bash: `\b` and `\a` in a Windows path became control characters in a
+    Markdown file (backspace, bell). Write the editing script to a file, then check for characters
+    under 32.
+- **jo's cel shading (2026.8)**: `jo_3d_set_light_bands(n)` is global (every lit polygon after it,
+  both CPUs: set it back to 0 on leaving) and its shadow band is softer than jo's light.
+  `jo_3d_draw_outline` is master-only, right after the model: a slave-drawn model moves to the
+  master (Zhou: CPU 76 to 118 %). Its lines are VDP1 commands (~a third of the polygons): draw the
+  outlined model last, or what comes after overflows the frame (`JO_DEBUG`: jo's error screen).
+  `jo_3d_set_mesh_smooth_light` doesn't take posed models (`jo_3d_model_draw_pose`).
+- **A merge or a commit that hangs** in the engine repo: it's GPG signing waiting for the
+  passphrase (`gpg -bsau ...` under `git`). The user's to enter; never `--no-gpg-sign`.
+- **jo's light goes through the current matrix** (3d.c, `__jo_3d_light`): in our world matrix
+  (scaled by 1/VIEW_WORLD_SCALE) a light given 1 long comes out 0.25, and lit models look flat.
+  Give it VIEW_WORLD_SCALE long. Each part's own scale is undone by jo (`inverse_scale`).
+- **Calling jo's model and skeleton functions links ~33 KB of jo** (2026-11-30): the program met the
+  stack. Shrinking `JO_GLOBAL_MEMORY_SIZE_FOR_MALLOC` (336 to 288 KB) fixed it, as before.
+- **A posed jo model's cost is the CPU, not VDP1**: 585 polygons, 28 bones, lit, took ~25 ms of the
+  slave a frame (VDP1 25 % busy). `jo_3d_slave_model_draw_pose` from a slave_draw job; the master
+  works out the pose first (`jo_3d_model_get_pose`), and the light before `slave_draw_begin`.
+- **Python on Windows writes in cp1252 unless told**: `open(p, 'w')` empties the file first, then
+  fails on any non-ASCII character (a Chinese name), leaving it empty (STORY.md, 2026-11-30;
+  restored from git and the day's edit scripts). Always pass `encoding='utf-8'` when writing docs.
+- **Backing off on foot is ~155 units a second** (walking ~225): a film that walks backwards to a
+  spot needs its own timing.
+- **Signed `>>` by a constant is still a libgcc routine** (`__ashiftrt_r4_N`, a bit at a time):
+  `ASR()` (fastmath.h), or a cast to unsigned when the value can't be negative. `slow_calls.py` names
+  the function: it caught three in new drawing code.
+- **`jo_malloc` takes new memory at the heap's end every time** (its default, JO_FAST_ALLOCATION):
+  a freed hole is reused only once the heap's full. For memory that's swapped back and forth (the
+  city's while you're up the CD block's lift), free first, then take with
+  `jo_malloc_with_behaviour(n, JO_MALLOC_TRY_REUSE_BLOCK)` (first fit), or the blocks walk up the
+  heap and leave holes. Print the pointers to check (the debug line's row 11).
+- **The pause menu's cursor stays where it was**: a film that opens it twice must press from the
+  line it left, not from the top. "Jump to" goes round past "stay" (no jump) back to the first place.
+- **jo keeps a loaded PCM in its Work RAM heap** (`jo_audio_load_pcm` reads the file with
+  `jo_fs_read_file`, which takes jo_malloc memory) until `jo_audio_make_resident` moves it to the
+  sound RAM and frees it. Make every sound resident at load; copy a `jo_sound` shared by two (a
+  pan, a pitch) after that, so the copy holds the sound RAM place, not the freed data.
+- **A sound cut short costs no sound RAM**: jo reads `data_length` each time it plays a `jo_sound`,
+  so a copy with a shorter (even) length plays only the start, from the same place in the sound
+  RAM (bit's stutter: `BIT_PART_BYTES`). A pitch per play: set `sample_rate` on the one `jo_sound`
+  just before `jo_audio_play_sound`, not a copy per pitch. Each play takes the first free channel:
+  a sound repeated every 12 frames overlaps itself if it's longer than 0.2 s. To cut it off
+  instead, `jo_audio_stop_sound` each copy first: it stops a channel only if that channel still
+  plays that `jo_sound`, so it's safe on one that's finished or never played.
+- **Spoken words, free and small**: Flite (permissive licence, its output ours to ship) and sox in
+  a throwaway `alpine:latest` container (`apk add flite sox`), nothing installed on the PC:
+  `scripts/make_bit_voice.sh`. Saved as raw signed 8-bit at 8000 a second (`sox ... -r 8000 -b 8
+  -e signed -t raw`), loaded with `JoSoundMono8Bit`: a word ~2-3 KB. Flite's own speed:
+  `--setf duration_stretch=0.85`; trim its silence (`silence 1 0.01 1% reverse silence 1 0.01 1%
+  reverse`) so a word starts when it's played. eSpeak NG's voices are in the same repository
+  (`espeak-ng`). Avoided: SAM (rights unclear), Windows' voices (Microsoft limits shipping them).
+  In Git Bash, `MSYS_NO_PATHCONV=1` before `docker run -v`, and in PowerShell a `$w` inside a
+  `sh -c "..."` is expanded by PowerShell first: put the commands in a script file.
+- **Something kept by your view** (bit, by your shoulder): `level_camera()` gives this frame's eye
+  and its right, up and forward (x1024). Its place = eye + (right x a + up x b + forward x c) >> 10,
+  then eased a quarter of the way each frame in world units, so it lags a turn a little instead of
+  sticking to the glass. Call it after `level_view_begin`.
+- **Bresenham's line: test both on the error as it was** (`e2 = 2 * err` once a step). Testing the
+  second on the error the first had just changed overshoots on some slopes and never ends: the
+  manual's S curve happened to miss it for days, its first arrowheads hung the tests.
+- **A test that hangs prints nothing useful through `Select-String`**: run `tests\build\tests.exe`
+  on its own with `Start-Process -RedirectStandardOutput` and a timeout; the last name it printed
+  is the test that hangs.
+- **A mesh built by hand shows nothing without the polygon's kind bits**: jo's `JO_VDP1_POLYGON`
+  must go into the attribute's sort (`>> 16 & 0x1c`), draw mode (`>> 24 & 0xc0`) and direction
+  (`& 0x3f`), as `drone_draw.c`'s `polygon()` does. Without them bit's faces were taken for
+  something else and nothing was drawn, no warning.
+- **Compiling a file for size**: `#pragma GCC optimize("Os")` at its top, inside `#ifdef __GNUC__`
+  (MSVC builds the PC tests with /WX and stops on an unknown pragma, C4068). Bit's two files: 4.4
+  KB at -O2, 3.9 at Os. Only for code off the hot path.
+- **A burst of shots in a film can miss what it's waiting for**: a talking moment shorter than the
+  gap between bursts falls in the gap. Find when it happens first (a temporary `jo_printf` of the
+  state on a spare row, one shot a second), then time the bursts to it.
+- **jo's glows build their VDP2 cells the first time they're turned on**: a frame too long. Turn
+  them on and off once at a load (`level_cd_room_glows_prepare`).
+- **A glow's rectangle never turns** (`JO_3D_GLOW_RECT`, `FRAME`: VDP2 cells, square to the
+  screen). A long lamp seen on a slant runs across it. A row of discs along the lamp follows it at
+  any angle (each placed at its own point): 3 a tube, big enough to run into each other (4 small
+  ones read as beads). Their overlaps cost the master CPU: +6% of a frame looking up at 6
+  (`cd_glow.steps`).
+- **One polygon of a mesh as its outline**: jo's polygon and polyline commands differ only in the
+  attribute's `direction` (`JO_VDP1_POLYGON` / `JO_VDP1_POLYLINE`: the same draw mode and options),
+  so `attributes[q].direction = JO_VDP1_DIRECTION_COMMAND(JO_VDP1_POLYLINE)` after the face is added
+  is enough. `jo_3d_set_mesh_polygon_wireframe` does the same but also resets the sort to centre and
+  checks `polygon_count`, which a per-frame mesh only sets at its end (level.c, `data_bus_add`).
+- **A cut textured quad's first corner** (2026-11-29): matching only the cut corner nearest the
+  first one asked for turned a near side's texture a quarter (its near foot far below the screen).
+  Match all four (`frustum_quad_turn`). The heading letter on the readout's row 2 is the cycle's,
+  not where you face on foot: it misleads a film's turns. To film a spot in the corridor, move a
+  "Jump to" place there for that film (jumps.c) and put it back.
+- **`draw_arena_walls` on foot** drew the pyramid and the corridor's walls and returned: anything
+  added to the bands there (the breach's pane) needs `block_band_draw` in that branch too.
+- **jo's video player at start-up** (main.c, `logo_draw`, 2026-11-29): `jo_video_play(onstop)`
+  frees every sprite when the film stops (`jo_sprite_free_all`, the game's too), and without a
+  stop callback keeps its 2 sprites, moving the game's ids. So play a logo before anything loads
+  and load the game after. `onstop` runs inside the film's own callback, mid-stop: set a flag there
+  and start the game from your own callback the frame after (jo's callback list lets a callback
+  remove itself). Turn the screen off (`jo_core_tv_off`) before loading: jo_core_init leaves it
+  off at boot, but the film has turned it on, and the half-loaded VDP2 planes showed. And turn it
+  on only once the game's first frame is on the screen (main.c, `screen_on`): jo applies a
+  frame's VDP2 state (the floor's camera, the text) when VDP1 shows its picture (#111), so on at
+  the end of the loading, the floor showed a field from VDP2's default camera, zoomed out with no
+  text. Counting 2 frames wasn't enough (the user's Mednafen still showed it): wait for jo's
+  applied frame tag to reach the first frame's (internals; a 30-frame cap). Shots, even back to
+  back (~50 ms, 3 fields), can't resolve a field: record (`boot_frames.steps`,
+  `first_frames.py` reads the first frames after the black). The video
+  module is ~12 KB of program (its init's linked whenever the module's on), and the switch has to
+  be in the makefile: the build tools have no grep to read features.h from make.
+- **Linking a jo module can push the program into the stack** ("Program too big ... overlap the
+  stack at 0x060FBC00"): `--gc-sections` drops a module until it's called, then its BSS arrives
+  (glows: 26 KB). How far: `game.map`'s `_end`, not `__jo_work_end`. jo's work area (~121 KB)
+  starts at the next 16 KB step after `_end`, so `__jo_work_end` jumps a step at a time and its
+  distance to 0x060FBC00 says nothing of what's left. For us `_end` must stay at or under 0x060DC000
+  (2026-11-26: 0x060D842C, 15 KB left; read the other way it looked like 22). `tools/bss_sizes.py`
+  lists the big arrays. A per-frame mesh for a place where the city isn't drawn can borrow the
+  city's arrays (the CD block room uses the towers').
 - VDP1 Gouraud shading costs per pixel even with a table that changes nothing. On the huge
   wall pieces next to the camera it took 60 fps to ~45 while the CPU sat at 15%: low CPU with
   a low frame rate means VDP1 is the bottleneck. Set `CL_Gouraud` per quad only when a corner
@@ -912,6 +1204,14 @@ bitten us more than once.
 - jo keeps VDP2 state with the VDP1 frame it belongs to for its glows (`__jo_vdp1_frame_tag()`,
   `__jo_vdp1_displayed_frame_changed()`, internal). The planes (`jo_background_3d_plane_*_draw`)
   don't: they write when called. So our `VDP2_DELAY` ring is right only while frames are on time.
+- **30 and 60 fps in one game** (jo's `jo_core_set_framerate()`, 2026-11-28): `framerate_follow`
+  in input.c decides once a frame from the state (the crash on and not in the CD room: 2), never at
+  each way in. The game already steps by fields (`perf_last_frame_vblanks`), so its speed holds;
+  `FRAME_STEPS_MAX` is 4 for one late frame at 30. Counters of *drawn* frames (pulses, the sky's
+  and drones' clock) add `jo_core_get_framerate()`, else they run at half speed at 30. The debug
+  line's cpu is of the frame (two fields at 30). jo's first change to 2 measures VDP1's erase and
+  shows one black field: once per screen mode, so it's made on the crash's black code screen. At 30
+  the bench went from 3 views late (18, 19, 27) to none (peaks 61% of a frame).
 
 ## SEGA's own VDP1 and VDP2 manuals: the hardware as designed
 
@@ -1178,6 +1478,15 @@ Also in `Manuals/`:
     (TIER = 0x01) and clear the flag after each message.
   - A shared command word must be read cache-through (+0x20000000).
 - **Changing the CPU clock (SMPC) resets the slave:** start it again afterwards.
+- **Measure before giving the slave a job** (2026-11-28, the CD room's glow bar, `tube_glow.c`):
+  writing a glow's cells (sums per 4 pixels, ~50 cells) as a slave job cost *more* than on the
+  master: the master waited 2900-5600 ticks for it and ran slower itself (99% of a frame where the
+  master alone was 52-96%). Queued first in the frame or last, to VDP2 directly or to RAM plus one
+  DMA: the same. 98-99% on every shot, even with the tube nearly off the screen: cause not found
+  (bus contention was a guess, not measured). The corridor's floor jobs work; this one didn't.
+  Twice now in the CD room (the glow's cells, then the body's mesh at the podium): any slave job
+  there cost ~15-20 points of a frame whatever its size; the same work on the master cost 5-8.
+  Measure a slave job against the master before keeping it. `mwait` on the debug line shows the master waiting.
 
 ## Look and feel decisions so far
 
@@ -1410,6 +1719,78 @@ Also in `Manuals/`:
   last frame it froze on a terminal-screen flash (an empty terminal and a cursor).
 - **jo_sprite_add_tga works mid-game** (into VDP1 RAM, not BSS): textures for later scenes can wait
   for a load point. `tools/make_glass.py` makes the corridor's broken glass (`GLASS0-3.TGA`).
+- **Text in the world** (2026-11-26, the CD panel's labels: `tools/make_labels.py`, level.c
+  `cd_panel_label`):
+  - **Size it from a film first.** At arm's length a world unit was ~0.6 of a pixel, so a 5 x 7
+    letter needs 2 units a texel (a pixel a texel) to read: words didn't fit on the buttons, which
+    got signs instead.
+  - **No one-texel diagonals** at that size: a `/` stepping one texel a row came out as broken
+    dots (the power displays' first film). Make each row's stroke touch the next one's (`0x03,
+    0x02, 0x06, ...`).
+  - **A number that changes: a picture drawn when it does** (`cd_power_add`, the readout's way:
+    the glyph bits into the room's memory, `jo_sprite_replace`), one quad, not a quad a digit.
+  - **Many small textures in one file:** `jo_sprite_add_tga_tileset`, one CD read; the tiles' sprites
+    are numbered in a row from the id it returns. Have the generator write the C table too.
+  - **Textured quads ignore their colour**, so in a flat-coloured room lit by `cd_room_lit` they don't
+    dim with the light. The fog's Gouraud table (`object_fog_set_quad`, the same level at all 4
+    corners) dims them, but only by about half: ramp it twice as steeply and stop drawing them in
+    near dark.
+  - **Draw a small textured quad whole or skip it.** `level_face_textured` falls back to its flat
+    colour when a cut leaves other than 4 corners: a label would become a solid block.
+  - **Big block letters: a tiny texture, one quad a word** (2026-11-26, the CD room's sign:
+    `cd_room_sign`). A texel a cell of the letters (CD is 8 x 5 texels), stretched over a quad (on the side walls, 26 x 28 units a texel):
+    VDP1 doesn't smooth, so the blocks stay crisp. To dim it with a flat-lit room, write the texture
+    again when the light changes (`jo_sprite_replace`, 80 texels: only while the tube strikes).
+  - **Every flat face costs the master CPU, seen or not.** The same sign as 21 flat quads (a stroke
+    each, through `cd_room_face`: placed, classified, cut) took looking up at a bare corner from 86%
+    of a frame to 100%, peaks 121%, frames late: ~0.7% of a frame a face. Two textured quads: back
+    to 81-87%. Count faces before adding detail.
+- **A sprite over the 3D view goes at the HUD's depths** (2026-11-26, the CD room's manual held up:
+  `level_cd_manual_draw`). `jo_sprite_draw3D`'s z is sorted with the 3D's polygons: at z 100 the
+  room's faces were drawn over it (held, VDP1 busy, nothing seen). `hud.c` uses 2.4 to 6; the manual
+  3. And `jo_sprite_change_sprite_scale()` takes a **float** (emulated): use
+  `jo_sprite_change_sprite_scale_fixed(JO_FIXED_1)`.
+- **A whole picture drawn by the program in one frame is frames late** (the manual's page, 240 x 208
+  at 4 bits, then `jo_sprite_add_4bits_lut`: peaks of 235%, a late frame at every turn). Fill rows a
+  byte at a time (`memset` the pairs), write text texels without per-texel bounds checks, and draw
+  it a part a frame, showing the old picture meanwhile.
+- **MSVC keeps two uses of a string literal apart** (the PC's tests): `strchr(CD_PANEL_GLYPH_CHARS,
+  c) - CD_PANEL_GLYPH_CHARS` was nonsense there (garbled letters), though gcc merges them on the
+  Saturn. Name one copy (`static const char glyphs[] = ...`) and use it for both.
+- **A thing on the floor is under the view's foot from ~90 units in** (the eye's 68 up, the view
+  37 degrees down at most). Something to pick up must be in reach from farther than that, or its
+  sign (the manual's pulsing clip) is never seen while it works.
+  - **List its corners from the texture's top left.** cd_room_face's upright quads start at the bottom
+    right, which turns the text.
+  - **Letters a unit or two over another face's edge lose a row** to it (the painter's sort, rounding):
+    keep 2 units clear.
+- **Pictures on one plane: chain them after the face they're on** (2026-11-26, the CD block's
+  window, `game/cd_window.h`): `JO_3D_SORT_PREVIOUS` after the glass draws them in list order at its
+  depth; sorted by their own depths, faces on one plane flicker. Add them only if the base face was
+  added, or they chain onto whatever came before. And keep what matters clear of a recessed
+  window's edges: from where you stand the reveal hides some (~10 units of a 20-deep reveal at the
+  CD panel's distance), so the strip's zone 0 was at first behind it.
+- **Every small face costs the CPU, however small on screen** (the CD block's window, 2026-11-26:
+  measured in a film against the same film with it not drawn, `cd_window_cpu.steps`). ~45 quads
+  (the window's marks and a readout a quad a character) took the room from 79% of a frame to 117%,
+  51 fps. What brought it to 81-86%:
+  - **Text that changes rarely: one textured quad**, its picture drawn by the program into RAM
+    when the text changes and copied into its sprite (`jo_sprite_replace`: a DMA copy, and the
+    SH-2's cache is write-through, so it sees what the CPU wrote). Colours come free in the picture.
+  - **Faces on one plane: test the plane once.** Inside the guard band (`FRUSTUM_GUARD`), send them
+    uncut: VDP1 clips to the screen. Their corners are a multiply and an add along the plane.
+  - **Then fewer faces**: 9 ticks out, the scratch in 4 steps, not 8.
+- **A mesh's worst case: count the planes that really cut it.** Each plane a face is cut by adds a
+  corner at most; faces cut by `FRUSTUM_SCREEN` (5 planes) have at most 9 corners and 4 quads, not
+  `FRUSTUM_POLY_MAX`'s 20 (the CD block room's arrays were sized for 20 and near the towers' they
+  borrow: counted right, the window's rectangles fit and the block still shrank, 34 KB to 29 KB).
+- **Out of room before the stack: shrink jo's static heap** (`JO_GLOBAL_MEMORY_SIZE_FOR_MALLOC`).
+  jo-engine 2026 gives the heap the high Work RAM the program leaves free anyway, so taking 16 KB
+  off it loses nothing and gives the program 16 KB. Check `jo_memory_usage_percent()` first (the
+  debug screen's row 11): with the sounds in the sound RAM it's 2-8%.
+- **A compile-time check in the PC tests**: MSVC refuses `CHECK(A <= B)` on constants (C4127), so
+  check sizes where they're used, as an array whose size goes -1 when they're wrong
+  (`cd_window.c`'s `cd_window_strip_fits`).
 - **The game boots on foot in the corridor** (`BOOT_ON_FOOT 1`, src/features.h): round 5 entered,
   the corridor opened and the memory swapped (no freeze), you stood near the stairs. Corridor
   films run straight from the build: `tests\e2e\run_e2e.ps1 -Steps greybox.steps` (~50 s, with
