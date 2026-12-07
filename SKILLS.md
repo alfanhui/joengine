@@ -482,6 +482,27 @@ bitten us more than once.
 
 ## Saturn / SGL / jo facts that cost time
 
+- **Shadows on a VDP2 floor** (2026-12-03, Zhou's, `kept_draw.c`): polygons coloured
+  `JO_VDP2_SHADOW_COLOR` plus `jo_vdp2_enable_shadow(JO_RBG0_SCREEN)` halve the floor under them,
+  in our 16-bit frame buffer too (jo's display modes sample; the fighters sample is 8-bit). Build
+  them with `jo_3d_set_mesh_polygon_color` / `jo_3d_set_mesh_color` (unlit, no gouraud: either
+  changes the code). Overlaps don't darken twice. Draw them with a big depth bias (4000) so they're
+  drawn first, or their pixels punch the shadow colour through whatever's on top (his feet). The
+  master's bias doesn't reach the slave's draws (`jo_3d_slave_set_depth_bias` is its own).
+  - **A pose shadow = a stand-in on the same skeleton, flattened.** jo composes matrices only from
+    turns, scales and moves, but a squash along the light is one: turn the light's level part onto
+    +y, scale (1, n, 0), turn x by phi, turn back (tan phi = -b, n = sqrt(1 + b^2), b = the light's
+    level length over its drop). jo's ops multiply on the right (rows are the local axes,
+    3d.c `jo_3d_matrix_translate`), rotations anticlockwise. A zero scale is fine: culling is by
+    screen winding. Check a new squash in a loud colour first (magenta), then the shadow colour.
+  - **`jo_3d_model_draw_pose` takes another model's pose** when the bones match in number and order:
+    a stand-in with `'animations': []`, `'skin': false` (tools/make_zhou_shadow.py).
+  - **Far away, nothing is culled**: under a pixel, jo can't tell a polygon's front from its back.
+    Zhou paused from the CD room's camera: 964 sent, 963 kept, 969 commands. Past jo's 955 a frame
+    is the error screen. A draw distance for anything that adds commands.
+  - **Check a shadow close up with an A/B**: by Zhou's side VDP1 read 86-90% busy, with or without
+    the shadow (`SHADOW_NEAR 0` for the B film): his own polygons by the camera, not the shadow.
+
 - **Never display a VDP2 screen you haven't set up** (2026-11-26): jo's master since the
   2026-11 merge sets NBG1's bitmap up only on its first drawing, so `GAME_SCREENS` with NBG1 in it
   displayed a screen with no map: VDP2 reads its pattern names from address 0 (bank A0). Behind
@@ -1595,6 +1616,23 @@ Also in `Manuals/`:
   `breach.steps` lands at slightly different times run to run. A press the game ignores (too
   soon) silently shifts every later step: look at the debug line's position and heading in each
   shot, not just the picture.
+- **E2E: a timed `shot` can miss a quick move by more than a second.** `wait` is the clock's
+  `sleep` (run.sh). Zhou's kicks (0.2 s held) were missed three times running with the waits
+  worked out from his form's times, and moving the waits 1.1 s later showed nearly the same
+  frames (why isn't known: the film's frame count fits about real time). The film (`record`) has every frame the
+  game showed: `python tests/e2e/film_frames.py tests/build/e2e/film.mov OUT 0 999999 30` writes
+  every 30th, then narrow down (2026-12-03).
+- **E2E: the pause menu's L moves the cursor, R changes the line**, and on "Jump to" each R is a
+  jump at once, round the list through "stay" (jumps.h). From Zhou's place (the last), 8 R's to
+  the CD block's hub and 5 back (kept_floor.steps); an L there moves off "Jump to" and the next R
+  toggles whatever line it's on (the debug text went off).
+- **A picture on VDP2's rotating floor lands turned** (jo: "clockwise rotated"): POOL.TGA's
+  columns run north (-y) on the floor, its rows east (+x), its middle where the matrix puts the
+  picture's middle (main.c, draw_kept_floor). A test pattern (`make_pool.py --test`: a red bar to
+  the right, a green one to the top) showed it in one film.
+- **`montage` takes one `-crop` for all its pictures** (the last given), even written between
+  them: for rows cropped differently, montage each row on its own and stack them
+  (`convert r1.png r2.png -append`).
 - **VDP1 fills a quad with lines between edges 0-3 and 1-2, one per pixel of the longer edge.**
   A tapered quad (a wall beside you: near column 800 px, far 50) listed top-first draws 800
   full-width lines crammed into the short end: heavy overdraw. Listed bottom-first (LB, LT, RT,
