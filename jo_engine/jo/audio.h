@@ -93,6 +93,9 @@ void	jo_audio_init(void);
  *  @remarks JO_CD_SECTOR_SIZE = 2352 in the makefile makes a single image (game.bin with the data and the audio
  *  tracks, and game.cue): what the burning tools and all the emulators read. Mednafen refuses a cue sheet that points
  *  into a folder (JO_CD_AUDIO_DIR without JO_CD_SECTOR_SIZE = 2352) unless its setting filesys.untrusted_fip_check is 0
+ *  @remarks A read of a file stops the CD audio. The drive is looked at during the first seconds (in jo_core_run(), not
+ *  with a music streamed by jo_audio_play_music()): still paused, the play is sent again (a play lost, or stopped by a
+ *  read done just after it); the files read in the background are waited for first
  *  @warning Requires JO_COMPILE_WITH_FS_MODULE
  */
 void	jo_audio_play_cd_track(const int from_track, const int to_track, const bool repeat_infinitely);
@@ -205,6 +208,29 @@ typedef struct
  */
 void    jo_audio_set_reverb(const jo_audio_reverb * const reverb);
 
+#if defined(JO_COMPILE_WITH_FS_SUPPORT) && defined(JO_COMPILE_WITH_3D_SUPPORT)
+
+/** @brief The echo of each room of a level of cells (jo/cell.h): the reverberation of the DSP of the SCSP changed when the
+ *  player goes to a cell of another echo (see jo_audio_update_cell_reverb())
+ *  @param reverbs The echoes (jo_audio_reverb: tiles, concrete, a furnished room, steel...)
+ *  @param cell_reverbs The echo of each cell (an index in reverbs), in the order of the cells of the level
+ *  @param cell_count Number of cells in cell_reverbs (the cells after them keep the echo of the room the player comes from:
+ *  the cells of the doors)
+ *  @remarks The tables are kept (not copied); the next jo_audio_update_cell_reverb() sets the echo
+ */
+void    jo_audio_set_cell_reverbs(const jo_audio_reverb * const reverbs, const unsigned char * const cell_reverbs, const int cell_count);
+
+/** @brief The echo of the room of the player (see jo_audio_set_cell_reverbs()): once per frame, it changes when he enters a
+ *  room of another echo
+ *  @param x Position of the player (world, Q16.16)
+ *  @param y Position: the feet (Saturn Y)
+ *  @param z Position
+ *  @param step His cell: its floor can be this much over his feet (world units, see jo_cells_find())
+ */
+void    jo_audio_update_cell_reverb(const jo_fixed x, const jo_fixed y, const jo_fixed z, const int step);
+
+#endif
+
 #endif
 
 #ifdef JO_COMPILE_WITH_AUDIO_DRIVER_SUPPORT
@@ -288,6 +314,37 @@ void	jo_audio_stop_sound(const jo_sound * const sound);
  *  (for instance the shots of an automatic weapon, longer than the time between 2 shots)
  */
 void	jo_audio_stop_channel(const unsigned char channel);
+
+/** @brief Play a sound on the next channel of a group (first to first + count - 1 in turn): the oldest sound of the group
+ *  is stopped (the shots of a burst, the impacts: each one heard from its start, none lost)
+ *  @param sound Sound
+ *  @param first First channel of the group
+ *  @param count Channels of the group
+ *  @param next The next channel of the group (0 to count - 1: keep it, 0 at the start), turned
+ */
+void    jo_audio_play_sound_on_next_channel(jo_sound * const sound, const int first, const int count, int * const next);
+
+/** @brief The pan of a sound on a side of the listener (90 degrees): the other speaker 15 dB lower (the SCSP lowers it by
+ *  3 dB per 8 of pan), still heard (see jo_audio_set_sound_position()) */
+# define JO_AUDIO_SIDE_PAN                  (40)
+
+/** @brief The listener of the sounds of a 3D game (the player, see jo_audio_set_sound_position()): set it when he moves or
+ *  turns
+ *  @param x Position on the ground (world)
+ *  @param z Position on the ground
+ *  @param yaw His direction (degrees, jo_sin() on X and jo_cos() on Z)
+ */
+void    jo_audio_set_listener(const jo_fixed x, const jo_fixed z, const int yaw);
+
+/** @brief The volume and the pan of a sound heard from a position by the listener (jo_audio_set_listener()): lower with the
+ *  distance, louder in the speaker of the side where it is (then play it)
+ *  @param sound Sound (its volume and pan written)
+ *  @param x Position of the sound on the ground (world)
+ *  @param z Position on the ground
+ *  @param volume Volume near the listener (0 to JO_MAX_AUDIO_VOLUME)
+ *  @param range Distance where it is not heard any more (world units)
+ */
+void    jo_audio_set_sound_position(jo_sound * const sound, const jo_fixed x, const jo_fixed z, const int volume, const int range);
 
 #ifdef JO_COMPILE_WITH_FS_SUPPORT
 
@@ -399,7 +456,7 @@ typedef enum
  *  @param format Format of the samples given to jo_audio_stream_write()
  *  @param channels 1 or 2 (2: left and right)
  *  @param rate Samples per second (4000 to 88200: 22050 for a voice, 44100 for a music)
- *  @param ring_samples Samples per channel in the ring: 4096 to 65536, a power of 2 (16384: 0.37 s at 44100 Hz). The
+ *  @param ring_samples Samples per channel in the ring: 8192 to 65536, a power of 2 (16384: 0.37 s at 44100 Hz). The
  *  game can write the ring ahead by this many samples (minus the block of 4096 played)
  *  @return false if the sound RAM has no room (the ring: ring_samples x 2 bytes per channel, 8 KB more for IMA ADPCM with
  *  the sound driver)
@@ -420,6 +477,8 @@ bool            jo_audio_stream_write(const void * const data, const unsigned in
 
 /** @brief Samples per channel that can be written now (jo_audio_stream_write())
  *  @return Count
+ *  @remarks Samples written too late (the SCSP played their place): the rest of the block played is silenced and the next
+ *  samples go to the next block (jo_audio_stream_written() jumps forward)
  */
 unsigned int    jo_audio_stream_room(void);
 
@@ -446,6 +505,91 @@ void            jo_audio_stream_set_volume(const unsigned char volume);
 
 /** @brief Stop the stream and free its place in the sound RAM */
 void            jo_audio_stream_close(void);
+
+#endif
+
+#ifdef JO_COMPILE_WITH_AUDIO_TRACKER_SUPPORT
+
+/*
+** Songs of the trackers (JO_COMPILE_WITH_AUDIO_TRACKER_MODULE = 1): MOD and XM (up to 28 channels) converted to .JOT
+** by Compiler/COMMON/jo_tracker.py (python3 jo_tracker.py song.xm cd/SONG.JOT). The 68000 plays them: no time of the
+** SH-2, the tempo doesn't depend on the frame rate
+*/
+
+/** @brief A song loaded in the sound RAM (jo_audio_load_song()) */
+typedef struct
+{
+    unsigned int    sound_ram;  // Offset of the song in the sound RAM (0: not loaded)
+    unsigned char   channels;   // Channels of the song
+}                   jo_song;
+
+#ifdef JO_COMPILE_WITH_FS_SUPPORT
+/** @brief Load a song (.JOT) of the CD in the sound RAM
+ *  @param filename Filename (upper case and shorter than 8 characters, e.g. "SONG.JOT")
+ *  @param song The song loaded
+ *  @remarks The song stays in the sound RAM like a resident sound (jo_audio_make_resident()), until jo_audio_free_resident()
+ *  @return true if succeed, false if the file is not a song or the sound RAM has no room
+ */
+bool            jo_audio_load_song(const char * const filename, jo_song * const song);
+#endif
+
+/** @brief Load a song (.JOT) of the memory in the sound RAM
+ *  @param data The content of the .JOT file
+ *  @param size Its size (bytes)
+ *  @param song The song loaded
+ *  @remarks The data can be freed after (copied in the sound RAM, kept there until jo_audio_free_resident())
+ *  @return true if succeed, false if the data is not a song or the sound RAM has no room
+ */
+bool            jo_audio_load_song_from_memory(const void * const data, const unsigned int size, jo_song * const song);
+
+/** @brief Play a song loaded by jo_audio_load_song() (the song played before stops)
+ *  @param song Song
+ *  @param loop The song starts again at its end (at its restart position)
+ *  @remarks The song takes the last channels of the sounds, one for 2 channels of the song (a song of 8 channels: the
+ *  channels JO_SOUND_MAX_CHANNEL - 4 to JO_SOUND_MAX_CHANNEL - 1), until jo_audio_stop_song() or its end: the sounds
+ *  played there stop, jo_audio_play_sound() uses the channels before
+ *  @return true if the song plays, false if the song is not loaded
+ */
+bool            jo_audio_play_song(const jo_song * const song, const bool loop);
+
+/** @brief Stop the song (jo_audio_play_song()): its channels are free for the sounds again */
+void            jo_audio_stop_song(void);
+
+/** @brief Pause the song (jo_audio_play_song()): its notes are cut, the next notes play at the resume */
+void            jo_audio_pause_song(void);
+
+/** @brief Resume the song paused by jo_audio_pause_song() */
+void            jo_audio_resume_song(void);
+
+/** @brief Check if the song is playing (jo_audio_play_song())
+ *  @return true if the song is playing or paused, false when it is over (no loop) or stopped
+ */
+bool            jo_audio_is_song_playing(void);
+
+/** @brief Check if the song is paused (jo_audio_pause_song())
+ *  @return true if the song is paused
+ */
+bool            jo_audio_is_song_paused(void);
+
+/** @brief Set the volume of the songs (kept for the next songs)
+ *  @param volume Volume (JO_MIN_AUDIO_VOLUME to JO_MAX_AUDIO_VOLUME)
+ */
+void            jo_audio_set_song_volume(const unsigned char volume);
+
+/** @brief The position in the order list of the song played (to synchronize the game with the music)
+ *  @return Position (0 to the order count - 1)
+ */
+unsigned int    jo_audio_get_song_order(void);
+
+/** @brief The row played in the pattern of the song
+ *  @return Row (0 to the row count of the pattern - 1)
+ */
+unsigned int    jo_audio_get_song_row(void);
+
+/** @brief Count the times the song started again at its end (jo_audio_play_song() with loop)
+ *  @return Count since jo_audio_play_song()
+ */
+unsigned int    jo_audio_get_song_loops(void);
 
 #endif
 

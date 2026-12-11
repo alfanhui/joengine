@@ -286,6 +286,7 @@ static __jo_force_inline void               __jo_software_renderer_fill_colors(r
     register __jo_uint32_alias              *ptr32;
     register __jo_uint32_alias              *end32;
     unsigned int                            color32;
+    unsigned int                            groups;
 
     // 2 pixels per 32 bits write
     if (((unsigned int)ptr & 2) && ptr < end)
@@ -293,17 +294,20 @@ static __jo_force_inline void               __jo_software_renderer_fill_colors(r
     color32 = ((unsigned int)color << 16) | color;
     ptr32 = (__jo_uint32_alias *)ptr;
     end32 = ptr32 + JO_DIV_BY_2(end - ptr);
-    while (ptr32 + 4 <= end32)
-    {
-        ptr32[0] = color32;
-        ptr32[1] = color32;
-        ptr32[2] = color32;
-        ptr32[3] = color32;
-        ptr32 += 4;
-    }
+    ptr = (jo_color *)end32;
+    groups = (unsigned int)(end32 - ptr32) >> 2;
+    // Fill four words backwards per iteration. Each store also advances the pointer.
+    if (groups != 0)
+        __asm__ volatile ("1:\n\t"
+                          "mov.l %2, @-%0\n\t"
+                          "mov.l %2, @-%0\n\t"
+                          "mov.l %2, @-%0\n\t"
+                          "dt %1\n\t"
+                          "bf/s 1b\n\t"
+                          "mov.l %2, @-%0"
+                          : "+&r" (end32), "+&r" (groups) : "r" (color32) : "t", "memory");
     while (ptr32 < end32)
         *ptr32++ = color32;
-    ptr = (jo_color *)ptr32;
     if (ptr < end)
         *ptr = color;
 }
@@ -351,13 +355,9 @@ void                                        jo_software_renderer_draw_pixel2D(co
     __jo_software_renderer_plot_pixel(gfx, x, y, color);
 }
 
-static __jo_force_inline void               __jo_software_renderer_draw_pixel(const jo_software_renderer_gfx * const gfx, const jo_fixed x, const jo_fixed y, const jo_fixed z, const jo_color color)
+static __jo_force_inline void               jo_sr_write_pixel(const jo_software_renderer_gfx * const gfx,
+                                                              const unsigned int idx, const jo_fixed z, const jo_color color)
 {
-    unsigned int                            idx;
-
-    if (!__jo_software_renderer_pixel_clipping(gfx, x, y))
-        return;
-    idx = jo_fixed2int(x) + jo_fixed2int(y) * gfx->vram_size.width;
     if (gfx->depth_buffer == JO_NULL)
     {
         gfx->color_buffer[idx] = color;
@@ -380,7 +380,8 @@ static __jo_force_inline void               __jo_software_renderer_draw_pixel(co
 
 void                                        jo_software_renderer_draw_pixel3D(const jo_software_renderer_gfx * const gfx, const jo_fixed x, const jo_fixed y, const jo_fixed z, const jo_color color)
 {
-    __jo_software_renderer_draw_pixel(gfx, x, y, z, color);
+    if (__jo_software_renderer_pixel_clipping(gfx, x, y))
+        jo_sr_write_pixel(gfx, jo_fixed2int(x) + jo_fixed2int(y) * gfx->vram_size.width, z, color);
 }
 
 void                                        jo_software_renderer_draw_line3D(const jo_software_renderer_gfx * const gfx,
@@ -392,9 +393,14 @@ void                                        jo_software_renderer_draw_line3D(con
     jo_fixed x = x1 - x0;
     jo_fixed y = y1 - y0;
     jo_fixed ax = JO_ABS(x), ay = JO_ABS(y);
-    jo_fixed dx1 = x < JO_FIXED_0 ? -JO_FIXED_1 : x > JO_FIXED_0 ? JO_FIXED_1 : JO_FIXED_0;
-    jo_fixed dy1 = y < JO_FIXED_0 ? -JO_FIXED_1 : y > JO_FIXED_0 ? JO_FIXED_1 : JO_FIXED_0;
-    jo_fixed dx2 = dx1, dy2 = JO_FIXED_0;
+    int dx1 = (x > 0) - (x < 0);
+    int dy1 = (y > 0) - (y < 0);
+    int dx2 = dx1, dy2 = 0;
+    int px = jo_fixed2int(x0);
+    int py = jo_fixed2int(y0);
+    const int pitch = gfx->vram_size.width;
+    const int width = gfx->clipping_size.width;
+    const int height = gfx->clipping_size.height;
     jo_fixed n, i = JO_FIXED_0;
     if (ax <= ay)
     {
@@ -402,10 +408,10 @@ void                                        jo_software_renderer_draw_line3D(con
         JO_ZERO(dx2);
         dy2 = dy1;
     }
-    jo_fixed incr_t = jo_fixed_div(JO_FIXED_1, ax);
-    jo_fixed t = JO_FIXED_0;
     const bool gradient = color0 != color1;
     const bool depth = gfx->depth_buffer != JO_NULL;
+    const jo_fixed incr_t = gradient || depth ? jo_fixed_div(JO_FIXED_1, ax) : JO_FIXED_0;
+    jo_fixed t = JO_FIXED_0;
     // Color gradient: jo_lerp(C0 << 16, C1 << 16, t) is exactly (C0 << 16) + t * (C1 - C0) (no rounding), so the components
     // are 32 bits accumulators instead of 6 multiplications per pixel
     jo_fixed r = jo_int2fixed(JO_COLOR_SATURN_GET_R(color0));
@@ -423,15 +429,27 @@ void                                        jo_software_renderer_draw_line3D(con
             g += incr_g;
             b += incr_b;
         }
-        // The depth is only computed with a depth buffer
-        if (depth)
-            __jo_software_renderer_draw_pixel(gfx, x0, y0, jo_lerp(z0, z1, t), c);
-        else
-            __jo_software_renderer_plot_pixel(gfx, x0, y0, c);
+        if (px >= 0 && py >= 0 && px < width && py < height)
+        {
+            const unsigned int pixel = px + py * pitch;
+
+            if (depth)
+                jo_sr_write_pixel(gfx, pixel, jo_lerp(z0, z1, t), c);
+            else
+                gfx->color_buffer[pixel] = c;
+        }
         n += ay;
-        x0 += n >= ax ? dx1 : dx2;
-        y0 += n >= ax ? dy1 : dy2;
-        n -= n >= ax ? ax : JO_FIXED_0;
+        if (n >= ax)
+        {
+            px += dx1;
+            py += dy1;
+            n -= ax;
+        }
+        else
+        {
+            px += dx2;
+            py += dy2;
+        }
         t += incr_t;
     }
 }
@@ -555,6 +573,8 @@ enum
  *  segment instead of one per pixel) */
 #define JO_SR_SPAN                          (16)
 #define JO_SR_SPAN_SHIFT                    (4)
+/** @brief The textures read by jo_sr_fast_span(): row x width + column in 16 bits */
+#define JO_SR_FAST_SPAN_MAX_TEXELS          (1 << 16)
 
 /** @brief A vertex on the surface: its position (pixels, Q16) and its attributes */
 typedef struct
@@ -591,11 +611,55 @@ static __jo_force_inline int                jo_sr_div64(const int high, const un
     return (JO_SH2_DVDNTL);
 }
 
+/** @brief Start the division of jo_sr_w() (the CPU works during the division, read by jo_sr_w_result()). Not positive:
+ *  JO_FIXED_MAX / 1 (the result always read from the division unit: a choice with a constant made GCC multiply it by 3
+ *  products, not one dmuls.l)
+ */
+static __jo_force_inline void               jo_sr_w_start(const int inverse_w)
+{
+    if (inverse_w > 0)
+    {
+        JO_SH2_DVSR = inverse_w;
+        JO_SH2_DVDNTH = 1 << (40 - 32);
+        JO_SH2_DVDNTL = 0;
+        return;
+    }
+    JO_SH2_DVSR = 1;
+    JO_SH2_DVDNTH = 0;
+    JO_SH2_DVDNTL = JO_FIXED_MAX;
+}
+
+/** @brief The result of jo_sr_w_start() (waits for the end of the division) */
+static __jo_force_inline jo_fixed           jo_sr_w_result(void)
+{
+    return (JO_SH2_DVDNTL);
+}
+
+/** @brief Bits of a quotient of the division unit (signed 32 bits) */
+# define JO_SR_QUOTIENT_BITS                        (31)
+
+/** @brief A gradient of an attribute on a triangle: (n x 16) / det, by the division unit of the CPU when the quotient
+ *  fits in 32 bits (about 40 cycles instead of hundreds for the 64 bits division of the library, the same result)
+ *  @param dividend n x 16
+ *  @param det The determinant of the triangle
+ *  @return The gradient
+ */
+static __jo_force_inline jo_fixed           jo_sr_gradient(const long long dividend, const long long det)
+{
+    const unsigned long long                abs_dividend = (unsigned long long)(dividend < 0 ? -dividend : dividend);
+    const unsigned long long                abs_det = (unsigned long long)(det < 0 ? -det : det);
+
+    if (det == (int)det && (abs_dividend >> JO_SR_QUOTIENT_BITS) < abs_det)
+        return (jo_sr_div64((int)(dividend >> 32), (unsigned int)dividend, (int)det));
+    return ((jo_fixed)(dividend / det));
+}
+
 /** @brief w (Q16) from 2^24 / w */
 static __jo_force_inline jo_fixed           jo_sr_w(const int inverse_w)
 {
     // (2^40 / (2^24 / w) = w x 2^16)
-    return (inverse_w > 0 ? jo_sr_div64(1 << (40 - 32), 0, inverse_w) : JO_FIXED_MAX);
+    jo_sr_w_start(inverse_w);
+    return (jo_sr_w_result());
 }
 
 /** @brief A texel (repeated: the coordinates wrap around the texture)
@@ -787,6 +851,105 @@ static __jo_force_inline bool               jo_sr_depth_test(const unsigned int 
     return ((mask & (z < depth ? 1 : (z == depth ? 2 : 4))) != 0);
 }
 
+/** @brief Reduce a texture coordinate to [-size, size), preserving its position modulo size. */
+static __jo_force_inline jo_fixed           jo_sr_reduce_texture_coordinate(const jo_fixed value, const jo_fixed size)
+{
+    const unsigned int                      period = (unsigned int)size;
+
+    if ((unsigned int)value + period < period * 2u)
+        return (value);
+    return (value % size);
+}
+
+/** @brief A texture coordinate brought inside of the texture (0 to size excluded)
+ *  @param value Coordinate (Q16 texels)
+ *  @param size Width or height of the texture (Q16 texels)
+ */
+static __jo_force_inline jo_fixed           jo_sr_wrap_start(const jo_fixed value, const jo_fixed size)
+{
+    const jo_fixed                          wrapped = jo_sr_reduce_texture_coordinate(value, size);
+
+    return (wrapped < 0 ? wrapped + size : wrapped);
+}
+
+/** @brief A coordinate of jo_sr_wrap_start() moved by a step smaller than the size */
+static __jo_force_inline jo_fixed           jo_sr_wrap(const jo_fixed value, const jo_fixed size)
+{
+    if (value >= size)
+        return (value - size);
+    return (value < 0 ? value + size : value);
+}
+
+/** @brief A segment of a textured row, texels in RAM and sizes powers of 2 (see jo_sr_fast_span()) */
+typedef struct
+{
+    jo_color                                *pixel;
+    jo_fixed                                *z;             // JO_NULL: no depth
+    const jo_color                          *texels;
+    unsigned int                            width_mask;
+    unsigned int                            row_mask;       // (height - 1) x width
+    unsigned int                            depth_mask;     // See jo_sr_depth_mask()
+    jo_fixed                                depth;
+    jo_fixed                                depth_step;
+}                                           jo_sr_span;
+
+/** @brief The pixels of a segment (v multiplied by the width of the texture: the row of a texel without a multiplication)
+ *  @param s Segment
+ *  @param u Column (Q16 texels)
+ *  @param v Row x width (Q16 texels, modulo 2^32: the width x the height fits in 16 bits)
+ *  @param du Step of u
+ *  @param dv Step of v
+ *  @param count Pixels
+ *  @param depth_mask See jo_sr_depth_mask() (a constant: the test of the depth simplified)
+ */
+static __jo_force_inline void               jo_sr_fast_span_loop(const jo_sr_span * const s, unsigned int u, unsigned int v,
+                                                                 const unsigned int du, const unsigned int dv, int count,
+                                                                 const unsigned int depth_mask)
+{
+    jo_color                                *pixel = s->pixel;
+    jo_fixed                                *z = s->z;
+    const jo_color * const                  texels = s->texels;
+    const unsigned int                      width_mask = s->width_mask;
+    const unsigned int                      row_mask = s->row_mask;
+    jo_fixed                                depth = s->depth;
+    const jo_fixed                          depth_step = s->depth_step;
+    jo_color                                color;
+
+    for (; count > 0; --count, ++pixel)
+    {
+        color = texels[((v >> 16) & row_mask) + ((u >> 16) & width_mask)];
+        u += du;
+        v += dv;
+        if (z == JO_NULL)
+        {
+            if (color != JO_COLOR_Transparent)
+                *pixel = color;
+            continue;
+        }
+        if (color != JO_COLOR_Transparent && jo_sr_depth_test(depth_mask, depth, *z))
+        {
+            *pixel = color;
+            *z = depth;
+        }
+        ++z;
+        depth += depth_step;
+    }
+}
+
+/** @brief The pixels of a segment, the loop chosen for the usual depth tests (see jo_sr_fast_span_loop()) */
+static void                                 jo_sr_fast_span(const jo_sr_span * const s, const unsigned int u, const unsigned int v,
+                                                            const unsigned int du, const unsigned int dv, const int count)
+{
+    if (s->z == JO_NULL)
+        jo_sr_fast_span_loop(s, u, v, du, dv, count, 0);
+    else if (s->depth_mask == jo_sr_depth_mask(JO_SR_DEPTH_LESS_OR_EQUAL))
+        jo_sr_fast_span_loop(s, u, v, du, dv, count, jo_sr_depth_mask(JO_SR_DEPTH_LESS_OR_EQUAL));
+    else if (s->depth_mask == jo_sr_depth_mask(JO_SR_DEPTH_LESS))
+        jo_sr_fast_span_loop(s, u, v, du, dv, count, jo_sr_depth_mask(JO_SR_DEPTH_LESS));
+    else
+        jo_sr_fast_span_loop(s, u, v, du, dv, count, s->depth_mask);
+}
+
 /** @brief The x of an edge on a row (Q16)
  *  @param p First vertex (the top)
  *  @param slope dx / dy (Q16)
@@ -882,9 +1045,9 @@ static void                                 jo_sr_fill_triangle(const jo_softwar
             continue;
         }
         n = (long long)(b->a[k] - a->a[k]) * dy2 - (long long)(c->a[k] - a->a[k]) * dy1;
-        d[k][0] = (jo_fixed)((n << 4) / det);
+        d[k][0] = jo_sr_gradient(n << 4, det);
         n = (long long)(c->a[k] - a->a[k]) * dx1 - (long long)(b->a[k] - a->a[k]) * dx2;
-        d[k][1] = (jo_fixed)((n << 4) / det);
+        d[k][1] = jo_sr_gradient(n << 4, det);
     }
     gouraud = texture == JO_NULL && (a->a[JO_SR_RED] != b->a[JO_SR_RED] || a->a[JO_SR_RED] != c->a[JO_SR_RED] ||
                                      a->a[JO_SR_GREEN] != b->a[JO_SR_GREEN] || a->a[JO_SR_GREEN] != c->a[JO_SR_GREEN] ||
@@ -956,39 +1119,103 @@ static void                                 jo_sr_fill_triangle(const jo_softwar
             jo_fixed                        v1;
             jo_fixed                        du;
             jo_fixed                        dv;
+            int                             next;
+            jo_fixed                        uw = 0;
+            jo_fixed                        vw = 0;
+            jo_fixed                        du_wrapped = 0;
+            jo_fixed                        dv_wrapped = 0;
             jo_color                        color;
+            jo_sr_span                      span;
+            // (the usual texture: RGB texels in RAM or in the VRAM, sizes powers of 2)
+            const jo_color * const          texels = texture->texels != JO_NULL ? texture->texels : (const jo_color *)texture->rgb;
+            const unsigned int              texture_width = (unsigned int)texture->width;
+            const bool                      fast = texels != JO_NULL && texture->width_mask >= 0 && texture->height_mask >= 0 &&
+                                                   (unsigned int)(texture->width * texture->height) <= JO_SR_FAST_SPAN_MAX_TEXELS;
+
+            const bool                      wrap = !fast && texels != JO_NULL;
+            const jo_fixed                  wrap_width = jo_int2fixed(texture->width);
+            const jo_fixed                  wrap_height = jo_int2fixed(texture->height);
+
+            span.texels = texels;
+            span.width_mask = (unsigned int)texture->width_mask;
+            span.row_mask = (unsigned int)texture->height_mask * texture_width;
+            span.depth_mask = depth_mask;
+            span.depth_step = d[JO_SR_DEPTH][0];
 
             w = jo_sr_w(v[JO_SR_INVERSE_W]);
             u0 = jo_fixed_mult(v[JO_SR_U], w);
             v0 = jo_fixed_mult(v[JO_SR_V], w);
-            for (first = x; first < x_end; first += count)
+            // (w at the end of the next segment divided while the pixels of the segment are drawn)
+            count = JO_MIN(x_end - x, JO_SR_SPAN);
+            v[JO_SR_U] += d[JO_SR_U][0] * count;
+            v[JO_SR_V] += d[JO_SR_V][0] * count;
+            v[JO_SR_INVERSE_W] += d[JO_SR_INVERSE_W][0] * count;
+            jo_sr_w_start(v[JO_SR_INVERSE_W]);
+            for (first = x; first < x_end; first += count, count = next)
             {
-                count = JO_MIN(x_end - first, JO_SR_SPAN);
-                v[JO_SR_U] += d[JO_SR_U][0] * count;
-                v[JO_SR_V] += d[JO_SR_V][0] * count;
-                v[JO_SR_INVERSE_W] += d[JO_SR_INVERSE_W][0] * count;
-                w = jo_sr_w(v[JO_SR_INVERSE_W]);
+                w = jo_sr_w_result();
                 u1 = jo_fixed_mult(v[JO_SR_U], w);
                 v1 = jo_fixed_mult(v[JO_SR_V], w);
                 du = count == JO_SR_SPAN ? (u1 - u0) >> JO_SR_SPAN_SHIFT : (u1 - u0) / count;
                 dv = count == JO_SR_SPAN ? (v1 - v0) >> JO_SR_SPAN_SHIFT : (v1 - v0) / count;
-                for (k = count; k > 0; --k, ++pixel)
+                next = JO_MIN(x_end - first - count, JO_SR_SPAN);
+                if (next > 0)
                 {
-                    color = jo_sr_texel(texture, u0, v0);
-                    u0 += du;
-                    v0 += dv;
+                    v[JO_SR_U] += d[JO_SR_U][0] * next;
+                    v[JO_SR_V] += d[JO_SR_V][0] * next;
+                    v[JO_SR_INVERSE_W] += d[JO_SR_INVERSE_W][0] * next;
+                    jo_sr_w_start(v[JO_SR_INVERSE_W]);
+                }
+                if (fast)
+                {
+                    span.pixel = pixel;
+                    span.z = z;
+                    span.depth = v[JO_SR_DEPTH];
+                    jo_sr_fast_span(&span, (unsigned int)u0, (unsigned int)v0 * texture_width, (unsigned int)du,
+                                    (unsigned int)dv * texture_width, count);
+                    pixel += count;
                     if (depth)
                     {
-                        if (color != JO_COLOR_Transparent && jo_sr_depth_test(depth_mask, v[JO_SR_DEPTH], *z))
-                        {
-                            *pixel = color;
-                            *z = v[JO_SR_DEPTH];
-                        }
-                        ++z;
-                        v[JO_SR_DEPTH] += d[JO_SR_DEPTH][0];
+                        z += count;
+                        v[JO_SR_DEPTH] += d[JO_SR_DEPTH][0] * count;
                     }
-                    else if (color != JO_COLOR_Transparent)
-                        *pixel = color;
+                }
+                else
+                {
+                    // (texels in RAM, sizes not powers of 2: u and v kept inside of the texture instead of 2 modulos per
+                    // pixel)
+                    if (wrap)
+                    {
+                        uw = jo_sr_wrap_start(u0, wrap_width);
+                        vw = jo_sr_wrap_start(v0, wrap_height);
+                        du_wrapped = jo_sr_reduce_texture_coordinate(du, wrap_width);
+                        dv_wrapped = jo_sr_reduce_texture_coordinate(dv, wrap_height);
+                    }
+                    for (k = count; k > 0; --k, ++pixel)
+                    {
+                        if (wrap)
+                        {
+                            color = texels[jo_fixed2int(vw) * (int)texture_width + jo_fixed2int(uw)];
+                            uw = jo_sr_wrap(uw + du_wrapped, wrap_width);
+                            vw = jo_sr_wrap(vw + dv_wrapped, wrap_height);
+                        }
+                        else
+                            color = jo_sr_texel(texture, u0, v0);
+                        u0 += du;
+                        v0 += dv;
+                        if (depth)
+                        {
+                            if (color != JO_COLOR_Transparent && jo_sr_depth_test(depth_mask, v[JO_SR_DEPTH], *z))
+                            {
+                                *pixel = color;
+                                *z = v[JO_SR_DEPTH];
+                            }
+                            ++z;
+                            v[JO_SR_DEPTH] += d[JO_SR_DEPTH][0];
+                        }
+                        else if (color != JO_COLOR_Transparent)
+                            *pixel = color;
+                    }
                 }
                 u0 = u1;
                 v0 = v1;

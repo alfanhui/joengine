@@ -58,9 +58,15 @@
 **   JO_COMPILE_WITH_AUDIO_DSP_MODULE = 1      the DSP of the SCSP runs a reverberation (dsp/reverb.scsp):
 **                                             jo_audio_set_reverb(), the reverb field of the sounds; its ring buffer
 **                                             takes the last 16 KB of the sound RAM
+**   JO_COMPILE_WITH_AUDIO_TRACKER_MODULE = 1  the driver (enabled with it) also plays the songs of the trackers (MOD
+**                                             and XM converted to .JOT by Compiler/COMMON/jo_tracker.py):
+**                                             jo_audio_play_song(), its tempo independent of the frame rate
 */
 
 #ifdef JO_COMPILE_WITH_AUDIO_DRIVER_SUPPORT
+# ifdef JO_COMPILE_WITH_AUDIO_TRACKER_SUPPORT
+#  define JO_DRIVER_TRACKER
+# endif
 # include "sound_driver/protocol.h"
 # include "audio_driver_68k.h"
 #endif
@@ -148,6 +154,10 @@ static unsigned int                 __jo_audio_movie_sound_ram = 0;
 static unsigned int                 __jo_audio_movie_resident_start;
 #endif
 static jo_audio_channel             __jo_audio_channels[JO_SOUND_MAX_CHANNEL];
+#ifdef JO_COMPILE_WITH_AUDIO_TRACKER_SUPPORT
+/** @brief The channels from this one to the last are taken by the song (JO_SOUND_MAX_CHANNEL: no song) */
+static unsigned int                 __jo_audio_song_first_channel = JO_SOUND_MAX_CHANNEL;
+#endif
 
 #ifdef JO_COMPILE_WITH_AUDIO_DRIVER_SUPPORT
 /** @brief The tunes (see jo_audio_play_tune()): one per channel, __jo_audio_tunes_playing of them on */
@@ -329,6 +339,8 @@ static bool                         jo_audio_job_post(jo_audio_job_area * const 
     volatile unsigned int           *dst32;
     volatile unsigned short         *dst16;
     unsigned int                    size;
+    unsigned int                    full;
+    unsigned int                    tail;
     unsigned int                    at;
     unsigned int                    i;
     unsigned int                    k;
@@ -347,18 +359,26 @@ static bool                         jo_audio_job_post(jo_audio_job_area * const 
         }
         jo_cpu_pause();
     }
-    // The bytes (by 32 bits when the data is aligned: the writes on the B bus are slow)
-    if (((unsigned int)data & 3) == 0)
+    // The bytes (by 32 bits when the data is aligned: the writes on the B bus are slow), the last word completed with zeros
+    full = bytes & ~(sizeof(unsigned int) - 1);
+    if (JO_MOD_POW2((unsigned int)data, sizeof(unsigned int)) == 0)
     {
         dst32 = (volatile unsigned int *)(JO_SOUND_RAM + area->start + at);
-        for (JO_ZERO(i); i < size; i += 4)
+        for (JO_ZERO(i); i < full; i += sizeof(unsigned int))
             *dst32++ = *(const unsigned int *)(data + i);
     }
     else
     {
         dst16 = (volatile unsigned short *)(JO_SOUND_RAM + area->start + at);
-        for (JO_ZERO(i); i < size; i += 2)
+        for (JO_ZERO(i); i < full; i += sizeof(unsigned short))
             *dst16++ = (unsigned short)((data[i] << 8) | data[i + 1]);
+    }
+    if (full < bytes)
+    {
+        JO_ZERO(tail);
+        for (i = full; i < bytes; ++i)
+            tail |= (unsigned int)data[i] << JO_MULT_BY_8(sizeof(unsigned int) - 1 - (i - full));
+        *(volatile unsigned int *)(JO_SOUND_RAM + area->start + at + full) = tail;
     }
     area->head = at + size;
     i = __jo_audio_job_head & (JO_DRIVER_JOB_LENGTH - 1);
@@ -434,6 +454,7 @@ static struct
     bool                            restart;        // Resumed in a repeat: the tracks again from their start at the end
     bool                            played;         // The rest of the tracks seen playing since the resume
     unsigned char                   wait;           // Frames before the next look at the drive
+    unsigned char                   checks;         // Plays sent again at most before the drive is seen playing
     unsigned int                    fad;
     int                             from_track;
     int                             to_track;
@@ -442,6 +463,15 @@ static struct
 
 /** @brief Drive status: the drive is in standby (stopped) */
 # define JO_AUDIO_CD_DRIVE_STANDBY          (0x02)
+/** @brief The frames between 2 looks at the drive, and before the first look after a play (the seek of the drive) */
+# define JO_AUDIO_CD_LOOK_FRAMES            (15)
+# define JO_AUDIO_CD_FIRST_LOOK_FRAMES      (60)
+/** @brief The plays sent again when the drive is still paused after a play (the command lost, or the play stopped by
+ *  a read of a file done just after it) */
+# define JO_AUDIO_CD_START_CHECKS           (8)
+
+/** @brief The files read in the background (fs.c): they have the drive, it is looked at after them */
+extern unsigned int                 __jo_fs_background_job_count;
 
 /** @brief Called at each frame by jo_core_run() (see jo_audio_play_music()) */
 extern void                         (*__jo_core_music_update)(void);
@@ -453,15 +483,32 @@ static void                         jo_audio_cd_update(void)
 {
     int                             status;
 
-    if (!__jo_audio_cd.restart || __jo_audio_cd.paused)
+    if ((!__jo_audio_cd.restart && __jo_audio_cd.checks == 0) || __jo_audio_cd.paused)
         return;
     if (__jo_audio_cd.wait > 0)
     {
         --__jo_audio_cd.wait;
         return;
     }
-    __jo_audio_cd.wait = 15;
+    __jo_audio_cd.wait = JO_AUDIO_CD_LOOK_FRAMES;
+    if (__jo_fs_background_job_count != 0)
+        return;
     status = __jo_cd_get_status(JO_NULL);
+    // (a play not seen yet: sent again while the drive stays paused; given up after JO_AUDIO_CD_START_CHECKS)
+    if (__jo_audio_cd.checks > 0)
+    {
+        if (status == JO_CD_DRIVE_PLAY)
+            JO_ZERO(__jo_audio_cd.checks);
+        else if (status == JO_CD_DRIVE_PAUSE || status == JO_AUDIO_CD_DRIVE_STANDBY)
+        {
+            --__jo_audio_cd.checks;
+            __jo_audio_cd.wait = JO_AUDIO_CD_FIRST_LOOK_FRAMES;
+            __jo_cd_play_tracks(__jo_audio_cd.from_track, __jo_audio_cd.to_track, __jo_audio_cd.play_mode);
+        }
+        if (__jo_audio_cd.checks == 0 && !__jo_audio_cd.restart)
+            __jo_core_music_update = JO_NULL;
+        return;
+    }
     if (status == JO_CD_DRIVE_PLAY)
         __jo_audio_cd.played = true;
     else if (__jo_audio_cd.played && (status == JO_CD_DRIVE_PAUSE || status == JO_AUDIO_CD_DRIVE_STANDBY))
@@ -472,12 +519,13 @@ static void                         jo_audio_cd_update(void)
     }
 }
 
-/** @brief No restart pending (a new play, a stop) */
+/** @brief No restart and no check of a play pending (a new play, a stop) */
 static void                         jo_audio_cd_no_restart(void)
 {
-    if (__jo_audio_cd.restart && __jo_core_music_update == jo_audio_cd_update)
+    if ((__jo_audio_cd.restart || __jo_audio_cd.checks > 0) && __jo_core_music_update == jo_audio_cd_update)
         __jo_core_music_update = JO_NULL;
     __jo_audio_cd.restart = false;
+    JO_ZERO(__jo_audio_cd.checks);
 }
 
 void			    jo_audio_play_cd_track(const int from_track, const int to_track, const bool repeat_infinitely)
@@ -488,6 +536,12 @@ void			    jo_audio_play_cd_track(const int from_track, const int to_track, cons
     __jo_audio_cd.to_track = to_track;
     __jo_audio_cd.play_mode = repeat_infinitely ? JO_AUDIO_CD_ENDLESS_REPEAT : JO_AUDIO_CD_NO_REPEAT;
     __jo_cd_play_tracks(from_track, to_track, __jo_audio_cd.play_mode);
+    // (the drive looked at until it plays (the hook of jo_core_run() free: not with a music streamed from the CD))
+    if (__jo_core_music_update != JO_NULL)
+        return;
+    __jo_audio_cd.checks = JO_AUDIO_CD_START_CHECKS;
+    __jo_audio_cd.wait = JO_AUDIO_CD_FIRST_LOOK_FRAMES;
+    __jo_core_music_update = jo_audio_cd_update;
 }
 
 void		        jo_audio_stop_cd(void)
@@ -509,6 +563,7 @@ void		        jo_audio_resume_cd(void)
 {
     if (!__jo_audio_cd.paused)
         return ;
+    jo_audio_cd_no_restart();
     __jo_audio_cd.paused = false;
     // (the rest of the tracks once, then the tracks from their start in a repeat, see jo_audio_cd_update(); the hook of
     // jo_core_run() taken by a music streamed from the CD: the repeat from the pause position, as before)
@@ -518,7 +573,7 @@ void		        jo_audio_resume_cd(void)
         __jo_cd_play_from_fad(__jo_audio_cd.fad, __jo_audio_cd.from_track, __jo_audio_cd.to_track, JO_AUDIO_CD_NO_REPEAT);
         __jo_audio_cd.restart = true;
         __jo_audio_cd.played = false;
-        __jo_audio_cd.wait = 15;
+        __jo_audio_cd.wait = JO_AUDIO_CD_LOOK_FRAMES;
         __jo_core_music_update = jo_audio_cd_update;
         return;
     }
@@ -638,6 +693,9 @@ void		                    jo_audio_init(void)
         __jo_audio_cache[i].data = JO_NULL;
     for (JO_ZERO(i); i < JO_SOUND_MAX_CHANNEL; ++i)
         __jo_audio_channels[i].active = false;
+#ifdef JO_COMPILE_WITH_AUDIO_TRACKER_SUPPORT
+    __jo_audio_song_first_channel = JO_SOUND_MAX_CHANNEL;
+#endif
     JO_ZERO(__jo_audio_cache_next);
     JO_ZERO(__jo_audio_pending_count);
     __jo_audio_alloc_next = JO_AUDIO_PCM_AREA_START;
@@ -941,6 +999,10 @@ static bool                         jo_audio_channel_status(const unsigned int c
 {
     jo_audio_channel                *c;
 
+#ifdef JO_COMPILE_WITH_AUDIO_TRACKER_SUPPORT
+    if (channel >= __jo_audio_song_first_channel)
+        return (true);
+#endif
     c = &__jo_audio_channels[channel];
     if (!c->active)
         return (false);
@@ -1474,6 +1536,40 @@ void                                jo_audio_play_tune(const jo_audio_note * con
  Special thanks for VBT for sharing his experience with multiple PCMs.
  https://segaxtreme.net/threads/another-sonic-homebrew-for-saturn.23846/page-2
 */
+void                        jo_audio_play_sound_on_next_channel(jo_sound * const sound, const int first, const int count, int * const next)
+{
+    const int               channel = first + *next;
+
+    *next = (*next + 1) % count;
+    jo_audio_stop_channel((unsigned char)channel);
+    jo_audio_play_sound_on_channel(sound, (unsigned char)channel);
+}
+
+/** @brief The listener of the sounds (see jo_audio_set_listener()) */
+static jo_fixed             __jo_audio_listener_x = 0;
+static jo_fixed             __jo_audio_listener_z = 0;
+static int                  __jo_audio_listener_yaw = 0;
+
+void                        jo_audio_set_listener(const jo_fixed x, const jo_fixed z, const int yaw)
+{
+    __jo_audio_listener_x = x;
+    __jo_audio_listener_z = z;
+    __jo_audio_listener_yaw = yaw;
+}
+
+void                        jo_audio_set_sound_position(jo_sound * const sound, const jo_fixed x, const jo_fixed z, const int volume,
+                                                        const int range)
+{
+    const int               dx = jo_fixed2int(x - __jo_audio_listener_x);
+    const int               dz = jo_fixed2int(z - __jo_audio_listener_z);
+    const int               distance = (int)jo_sqrt((unsigned int)(dx * dx + dz * dz));
+
+    // (the right of the listener: (cos yaw, -sin yaw); a sound on his right louder in the right speaker)
+    sound->pan = (char)(distance > 0 ? jo_fixed2int(dx * jo_cos(__jo_audio_listener_yaw) - dz * jo_sin(__jo_audio_listener_yaw)) *
+                                       JO_AUDIO_SIDE_PAN / distance : 0);
+    sound->volume = (unsigned char)JO_MAX(JO_MIN_AUDIO_VOLUME, JO_MIN(JO_MAX_AUDIO_VOLUME, volume * JO_MAX(0, range - distance) / range));
+}
+
 void	                    jo_audio_play_sound(jo_sound * const sound)
 {
     register unsigned int   i;
@@ -1591,6 +1687,9 @@ static void                         __jo_audio_stream_keep_place(const unsigned 
 
 void                jo_audio_free_resident(void)
 {
+#ifdef JO_COMPILE_WITH_AUDIO_TRACKER_SUPPORT
+    jo_audio_stop_song();
+#endif
 #ifdef JO_COMPILE_WITH_FS_SUPPORT
     // (the place of a music stopped too: the next one takes it again at the end of the sound RAM; kept, the music played
     // after the resident sounds of a level was in the middle of the sound RAM, and the next levels had only the room before)
@@ -2217,7 +2316,8 @@ static unsigned int                 jo_audio_music_post_ima(const unsigned int c
                                header + bytes, __jo_audio_music_sound_ram, JO_AUDIO_MUSIC_RING_SAMPLES,
                                __jo_audio_music.written))
         {
-            // (the driver stopped: the block from its start again, decoded by the SH-2)
+            // (the driver stopped: the block from its start again, decoded by the SH-2 at the place of its first sample)
+            __jo_audio_music.written -= __jo_audio_music.samples_per_block - __jo_audio_music.ima_left;
             JO_ZERO(__jo_audio_music.ima_left);
             break;
         }
@@ -2926,6 +3026,10 @@ unsigned int                        jo_audio_get_music_underruns(void)
 # define JO_AUDIO_STREAM_BLOCK_SAMPLES      (4096)
 /** @brief The compressed bytes of a stream given to the 68000 (IMA ADPCM) */
 # define JO_AUDIO_STREAM_JOB_AREA_SIZE      (8192)
+/** @brief Fewest blocks in the ring (one block: the block played never changes) */
+# define JO_AUDIO_STREAM_MIN_BLOCKS         (2)
+/** @brief Most blocks in the ring (the SCSP tells the block it plays on 4 bits) */
+# define JO_AUDIO_STREAM_MAX_BLOCKS         (16)
 /** @brief Samples decoded by the SH-2 before they are written in the sound RAM (IMA ADPCM without the driver) */
 # define JO_AUDIO_STREAM_STAGE_SAMPLES      (256)
 
@@ -2997,6 +3101,43 @@ static void                         jo_audio_stream_put(const unsigned int chann
     }
 }
 
+/* Widen PCM8 into the sound RAM ring without a PCM16 staging buffer. */
+static void                         jo_audio_stream_put_pcm8(const unsigned int channel, const unsigned char *src,
+                                                             unsigned int count, const unsigned int place)
+{
+    volatile unsigned short        *ring;
+    volatile unsigned int          *words;
+    unsigned int                    w;
+    unsigned int                    n;
+    unsigned int                    pairs;
+    unsigned int                    high;
+
+    ring = (volatile unsigned short *)(JO_SOUND_RAM + __jo_audio_stream.sound_ram + channel * __jo_audio_stream.side_size);
+    w = place & (__jo_audio_stream.ring_samples - 1);
+    n = (__jo_audio_stream.ring_samples - w) & (__jo_audio_stream.ring_samples - 1);
+    if (n < count)
+        ring[__jo_audio_stream.ring_samples] = (unsigned short)(src[n] << 8);
+    while (count != 0)
+    {
+        n = JO_MIN(count, __jo_audio_stream.ring_samples - w);
+        count -= n;
+        if (w & 1)
+        {
+            ring[w++] = (unsigned short)(*src++ << 8);
+            --n;
+        }
+        words = (volatile unsigned int *)(ring + w);
+        for (pairs = n >> 1; pairs != 0; --pairs)
+        {
+            high = (unsigned int)*src++ << 24;
+            *words++ = high | ((unsigned int)*src++ << 8);
+        }
+        if (n & 1)
+            *(volatile unsigned short *)words = (unsigned short)(*src++ << 8);
+        w = 0;
+    }
+}
+
 /** @brief The block played (the SCSP monitor), at each VBLANK (interrupt) */
 static void                         jo_audio_stream_vblank(void)
 {
@@ -3059,11 +3200,12 @@ bool                                jo_audio_stream_open(const jo_audio_stream_f
     unsigned int                    size;
     unsigned int                    i;
 
-    if (channels < 1 || channels > 2 || rate < 4000 || rate > 88200 || ring_samples < JO_AUDIO_STREAM_BLOCK_SAMPLES ||
-        ring_samples > 16 * JO_AUDIO_STREAM_BLOCK_SAMPLES || (ring_samples & (ring_samples - 1)) != 0)
+    if (channels < 1 || channels > 2 || rate < 4000 || rate > 88200 ||
+        ring_samples < JO_AUDIO_STREAM_MIN_BLOCKS * JO_AUDIO_STREAM_BLOCK_SAMPLES ||
+        ring_samples > JO_AUDIO_STREAM_MAX_BLOCKS * JO_AUDIO_STREAM_BLOCK_SAMPLES || (ring_samples & (ring_samples - 1)) != 0)
     {
 #ifdef JO_DEBUG
-        jo_core_error("Stream: 1 or 2 channels, 4000 to 88200 Hz, 4096 to 65536 samples (a power of 2)");
+        jo_core_error("Stream: 1 or 2 channels, 4000 to 88200 Hz, 8192 to 65536 samples (a power of 2)");
 #endif
         return (false);
     }
@@ -3106,12 +3248,34 @@ bool                                jo_audio_stream_open(const jo_audio_stream_f
     return (true);
 }
 
+/** @brief Samples written too late (their place played): the rest of the block played silenced, the next ones written
+ *  in the next block */
+static void                         jo_audio_stream_catch_up(void)
+{
+    volatile unsigned int           *block;
+    unsigned int                    start;
+    unsigned int                    c;
+    unsigned int                    i;
+
+    if (!__jo_audio_stream.playing || (int)(__jo_audio_stream.written - jo_audio_stream_played()) >= 0)
+        return;
+    start = JO_MULT_BY_2((__jo_audio_stream.played_blocks * JO_AUDIO_STREAM_BLOCK_SAMPLES) & (__jo_audio_stream.ring_samples - 1));
+    for (JO_ZERO(c); c < __jo_audio_stream.channels; ++c)
+    {
+        block = (volatile unsigned int *)(JO_SOUND_RAM + __jo_audio_stream.sound_ram + c * __jo_audio_stream.side_size + start);
+        for (JO_ZERO(i); i < JO_DIV_BY_2(JO_AUDIO_STREAM_BLOCK_SAMPLES); ++i)
+            block[i] = 0;
+    }
+    __jo_audio_stream.written = (__jo_audio_stream.played_blocks + 1) * JO_AUDIO_STREAM_BLOCK_SAMPLES;
+}
+
 unsigned int                        jo_audio_stream_room(void)
 {
     unsigned int                    played;
 
     if (!__jo_audio_stream.open)
         return (0);
+    jo_audio_stream_catch_up();
     // (the samples of the blocks played: the block played now is not overwritten)
     played = __jo_audio_stream.playing ? __jo_audio_stream.played_blocks * JO_AUDIO_STREAM_BLOCK_SAMPLES : 0;
     return (played + __jo_audio_stream.ring_samples - __jo_audio_stream.written);
@@ -3160,9 +3324,6 @@ bool                                jo_audio_stream_write(const void * const dat
 {
     const unsigned char             *p;
     unsigned int                    c;
-    unsigned int                    i;
-    unsigned int                    n;
-    unsigned int                    done;
 
     if (!__jo_audio_stream.open || samples == 0 || samples > jo_audio_stream_room())
         return (false);
@@ -3175,13 +3336,7 @@ bool                                jo_audio_stream_write(const void * const dat
             break;
         case JoAudioStreamPcm8:
             for (JO_ZERO(c); c < __jo_audio_stream.channels; ++c)
-                for (JO_ZERO(done); done < samples; done += n)
-                {
-                    n = JO_MIN(samples - done, JO_AUDIO_STREAM_STAGE_SAMPLES);
-                    for (JO_ZERO(i); i < n; ++i)
-                        __jo_audio_stream_stage[i] = (short)((signed char)p[c * samples + done + i] << 8);
-                    jo_audio_stream_put(c, __jo_audio_stream_stage, n, __jo_audio_stream.written + done);
-                }
+                jo_audio_stream_put_pcm8(c, p + c * samples, samples, __jo_audio_stream.written);
             break;
         case JoAudioStreamImaAdpcm:
 #ifdef JO_COMPILE_WITH_AUDIO_DRIVER_SUPPORT
@@ -3255,6 +3410,234 @@ void                                jo_audio_stream_set_volume(const unsigned ch
     jo_audio_slot_write(JO_AUDIO_MUSIC_LEFT_SLOT, JO_SCSP_SLOT_TOTAL_LEVEL, (unsigned short)JO_SCSP_TOTAL_LEVEL(__jo_audio_stream.volume));
     if (__jo_audio_stream.channels == 2)
         jo_audio_slot_write(JO_AUDIO_MUSIC_RIGHT_SLOT, JO_SCSP_SLOT_TOTAL_LEVEL, (unsigned short)JO_SCSP_TOTAL_LEVEL(__jo_audio_stream.volume));
+}
+
+#endif
+
+#ifdef JO_COMPILE_WITH_AUDIO_TRACKER_SUPPORT
+
+/*
+** The songs of the trackers: the sequencer runs in the driver of the 68000 (sound_driver/tracker.c), the SH-2 only
+** sends the commands
+*/
+
+/** @brief The first 4 bytes of a song (.JOT): "JOT1" */
+# define JO_AUDIO_SONG_MAGIC                (0x4A4F5431)
+/** @brief The channel count in the header of a song */
+# define JO_AUDIO_SONG_CHANNELS_AT          (4)
+/** @brief The size of the song in its header (32 bits) */
+# define JO_AUDIO_SONG_SIZE_AT              (36)
+/** @brief The header of a song (bytes) */
+# define JO_AUDIO_SONG_HEADER_SIZE          (96)
+/** @brief The channels of a song: the 2 slots of each channel of the sounds */
+# define JO_AUDIO_SONG_MAX_CHANNELS         (JO_MULT_BY_2(JO_SOUND_MAX_CHANNEL))
+/** @brief The words of the command JO_DRIVER_SONG_PLAY */
+# define JO_AUDIO_SONG_PLAY_WORDS           (7)
+/** @brief The flag of JO_DRIVER_SONG_PLAY: the song starts again at its end */
+# define JO_AUDIO_SONG_LOOP                 (1)
+
+/** @brief The song played (the offset of its data in the sound RAM, 0: none) */
+static unsigned int                 __jo_audio_song_sound_ram = 0;
+static bool                         __jo_audio_song_paused = false;
+static unsigned char                __jo_audio_song_volume = JO_MAX_AUDIO_VOLUME;
+
+/** @brief Read a big endian 32 bits value
+ *  @param p Bytes
+ */
+static  __jo_force_inline unsigned int jo_audio_song_u32(const unsigned char * const p)
+{
+    return (((unsigned int)p[0] << 24) | ((unsigned int)p[1] << 16) | ((unsigned int)p[2] << 8) | p[3]);
+}
+
+/** @brief Give back the channels of the song to the sounds */
+static void                         jo_audio_song_free_channels(void)
+{
+    __jo_audio_song_first_channel = JO_SOUND_MAX_CHANNEL;
+    __jo_audio_song_sound_ram = 0;
+    __jo_audio_song_paused = false;
+}
+
+/** @brief Send a command of the songs to the driver
+ *  @param command JO_DRIVER_SONG_xxx
+ *  @param value First parameter
+ */
+static void                         jo_audio_song_command(const unsigned int command, const unsigned int value)
+{
+    unsigned short                  cmd[2];
+
+    if (!__jo_audio_driver_running)
+        return;
+    cmd[0] = (unsigned short)(command << 8);
+    cmd[1] = (unsigned short)value;
+    jo_audio_driver_post(cmd, 2);
+    jo_audio_driver_flush();
+}
+
+bool                                jo_audio_load_song_from_memory(const void * const data, const unsigned int size, jo_song * const song)
+{
+    const unsigned char             *p;
+    unsigned int                    start;
+
+#ifdef JO_DEBUG
+    if (data == JO_NULL || song == JO_NULL)
+    {
+        jo_core_error("data or song is null");
+        return (false);
+    }
+#endif
+    JO_ZERO(song->sound_ram);
+    JO_ZERO(song->channels);
+    p = (const unsigned char *)data;
+    if (size < JO_AUDIO_SONG_HEADER_SIZE || jo_audio_song_u32(p) != JO_AUDIO_SONG_MAGIC ||
+        jo_audio_song_u32(p + JO_AUDIO_SONG_SIZE_AT) > size || p[JO_AUDIO_SONG_CHANNELS_AT] == 0 ||
+        p[JO_AUDIO_SONG_CHANNELS_AT] > JO_AUDIO_SONG_MAX_CHANNELS)
+    {
+#ifdef JO_DEBUG
+        jo_core_error("not a song (.JOT) or too many channels");
+#endif
+        return (false);
+    }
+    if ((start = jo_audio_reserve_sound_ram(JO_AUDIO_ALIGN(size))) == 0)
+    {
+#ifdef JO_DEBUG
+        jo_core_error("no room in the sound RAM for the song (%d bytes)", size);
+#endif
+        return (false);
+    }
+    jo_dma_copy((void *)data, (void *)(JO_SOUND_RAM + start), JO_AUDIO_ALIGN(size));
+    song->sound_ram = start;
+    song->channels = p[JO_AUDIO_SONG_CHANNELS_AT];
+    return (true);
+}
+
+#ifdef JO_COMPILE_WITH_FS_SUPPORT
+bool                                jo_audio_load_song(const char * const filename, jo_song * const song)
+{
+    char                            *file;
+    int                             len;
+    bool                            loaded;
+
+#ifdef JO_DEBUG
+    if (filename == JO_NULL || song == JO_NULL)
+    {
+        jo_core_error("filename or song is null");
+        return (false);
+    }
+#endif
+    if ((file = jo_fs_read_file(filename, &len)) == JO_NULL)
+    {
+        JO_ZERO(song->sound_ram);
+        JO_ZERO(song->channels);
+        return (false);
+    }
+    loaded = jo_audio_load_song_from_memory(file, (unsigned int)len, song);
+    jo_free(file);
+    return (loaded);
+}
+#endif
+
+bool                                jo_audio_play_song(const jo_song * const song, const bool loop)
+{
+    unsigned short                  cmd[JO_AUDIO_SONG_PLAY_WORDS];
+    unsigned int                    first;
+    unsigned int                    slots;
+    register unsigned int           c;
+
+#ifdef JO_DEBUG
+    if (song == JO_NULL || song->sound_ram == 0)
+    {
+        jo_core_error("song is null or not loaded");
+        return (false);
+    }
+#endif
+    if (song == JO_NULL || song->sound_ram == 0 || !__jo_audio_driver_running)
+        return (false);
+    jo_audio_song_free_channels();
+    first = JO_SOUND_MAX_CHANNEL - JO_DIV_BY_2(song->channels + 1);
+    JO_ZERO(slots);
+    for (c = first; c < JO_SOUND_MAX_CHANNEL; ++c)
+    {
+        jo_audio_tune_off(c);
+        if (jo_audio_channel_status(c))
+            jo_audio_channel_off(c);
+        slots |= 3u << jo_audio_channel_slot(c);
+    }
+    __jo_audio_song_first_channel = first;
+    __jo_audio_song_sound_ram = song->sound_ram;
+    // (said playing before the 68000 reads the command: jo_audio_is_song_playing() just after is true)
+    JO_AUDIO_RAM16(JO_DRIVER_SONG_STATE) = JO_DRIVER_SONG_PLAYING;
+    cmd[0] = (unsigned short)(JO_DRIVER_SONG_PLAY << 8);
+    cmd[1] = (unsigned short)(song->sound_ram >> 16);
+    cmd[2] = (unsigned short)song->sound_ram;
+    cmd[3] = (unsigned short)(slots >> 16);
+    cmd[4] = (unsigned short)slots;
+    cmd[5] = (unsigned short)(loop ? JO_AUDIO_SONG_LOOP : 0);
+    cmd[6] = __jo_audio_song_volume;
+    jo_audio_driver_post(cmd, JO_AUDIO_SONG_PLAY_WORDS);
+    jo_audio_driver_flush();
+    return (true);
+}
+
+void                                jo_audio_stop_song(void)
+{
+    if (__jo_audio_song_sound_ram == 0)
+        return;
+    jo_audio_song_command(JO_DRIVER_SONG_STOP, 0);
+    jo_audio_song_free_channels();
+}
+
+void                                jo_audio_pause_song(void)
+{
+    if (__jo_audio_song_sound_ram == 0 || __jo_audio_song_paused)
+        return;
+    jo_audio_song_command(JO_DRIVER_SONG_PAUSE, 0);
+    __jo_audio_song_paused = true;
+}
+
+void                                jo_audio_resume_song(void)
+{
+    if (!__jo_audio_song_paused)
+        return;
+    jo_audio_song_command(JO_DRIVER_SONG_RESUME, 0);
+    __jo_audio_song_paused = false;
+}
+
+bool                                jo_audio_is_song_playing(void)
+{
+    if (__jo_audio_song_sound_ram == 0)
+        return (false);
+    if (JO_AUDIO_RAM16(JO_DRIVER_SONG_STATE) == JO_DRIVER_SONG_ENDED)
+    {
+        jo_audio_song_free_channels();
+        return (false);
+    }
+    return (true);
+}
+
+bool                                jo_audio_is_song_paused(void)
+{
+    return (__jo_audio_song_paused);
+}
+
+void                                jo_audio_set_song_volume(const unsigned char volume)
+{
+    __jo_audio_song_volume = JO_MIN(volume, JO_MAX_AUDIO_VOLUME);
+    jo_audio_song_command(JO_DRIVER_SONG_VOLUME, __jo_audio_song_volume);
+}
+
+unsigned int                        jo_audio_get_song_order(void)
+{
+    return (__jo_audio_song_sound_ram == 0 ? 0 : JO_AUDIO_RAM16(JO_DRIVER_SONG_ORDER));
+}
+
+unsigned int                        jo_audio_get_song_row(void)
+{
+    return (__jo_audio_song_sound_ram == 0 ? 0 : JO_AUDIO_RAM16(JO_DRIVER_SONG_ROW));
+}
+
+unsigned int                        jo_audio_get_song_loops(void)
+{
+    return (__jo_audio_song_sound_ram == 0 ? 0 : JO_AUDIO_RAM16(JO_DRIVER_SONG_LOOPS));
 }
 
 #endif

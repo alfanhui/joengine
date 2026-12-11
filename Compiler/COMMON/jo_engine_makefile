@@ -157,11 +157,18 @@ ifeq (1,${JO_COMPILE_WITH_TGA_MODULE})
 	SRCS += $(JO_ENGINE_SRC_DIR)/tga.c
 endif
 
-SRCS += $(JO_ENGINE_SRC_DIR)/software_renderer.c $(JO_ENGINE_SRC_DIR)/voxel.c
+SRCS += $(JO_ENGINE_SRC_DIR)/software_renderer.c $(JO_ENGINE_SRC_DIR)/voxel.c $(JO_ENGINE_SRC_DIR)/tilemap.c
 
 ifeq (1,${JO_COMPILE_WITH_AUDIO_MODULE})
 	CCFLAGS += -DJO_COMPILE_WITH_AUDIO_SUPPORT
 	SRCS += $(JO_ENGINE_SRC_DIR)/audio.c
+endif
+
+# The songs of the trackers (MOD and XM converted to .JOT by jo_tracker.py: jo_audio_play_song()): the sequencer runs in
+# the sound driver of the 68000, enabled with them
+ifeq (1,${JO_COMPILE_WITH_AUDIO_TRACKER_MODULE})
+	CCFLAGS += -DJO_COMPILE_WITH_AUDIO_TRACKER_SUPPORT
+	JO_COMPILE_WITH_AUDIO_DRIVER_MODULE = 1
 endif
 
 # The sound driver of the 68000 (the commands of the SH-2, the glides, the tones: jo_audio_play_tone())
@@ -204,7 +211,7 @@ endif
 endif
 
 # Levels (.JOL files, see Documentation/level_format.md)
-SRCS += $(JO_ENGINE_SRC_DIR)/level.c $(JO_ENGINE_SRC_DIR)/entity.c $(JO_ENGINE_SRC_DIR)/cell.c $(JO_ENGINE_SRC_DIR)/weapon.c $(JO_ENGINE_SRC_DIR)/vehicle.c
+SRCS += $(JO_ENGINE_SRC_DIR)/level.c $(JO_ENGINE_SRC_DIR)/entity.c $(JO_ENGINE_SRC_DIR)/cell.c $(JO_ENGINE_SRC_DIR)/path.c $(JO_ENGINE_SRC_DIR)/decal.c $(JO_ENGINE_SRC_DIR)/particle.c $(JO_ENGINE_SRC_DIR)/weapon.c $(JO_ENGINE_SRC_DIR)/vehicle.c
 
 ifeq (1,${JO_COMPILE_WITH_FS_MODULE})
 	CCFLAGS += -DJO_COMPILE_WITH_FS_SUPPORT
@@ -217,6 +224,12 @@ ifeq (1,${JO_COMPILE_WITH_STORYBOARD_MODULE})
 endif
 
 SRCS += $(JO_ENGINE_SRC_DIR)/mode7.c
+
+# The vertical screen (the TV on its side, see jo/tate.h): jo_tate_set(). Off: no code of it in the program, nothing tested
+# while the sprites, the text and the maps of tiles are drawn
+ifeq (1,${JO_COMPILE_WITH_TATE_MODULE})
+	CCFLAGS += -DJO_COMPILE_WITH_TATE_SUPPORT
+endif
 
 ifeq (1,${JO_COMPILE_WITH_PROFILER_MODULE})
 	CCFLAGS += -DJO_COMPILE_WITH_PROFILER_SUPPORT
@@ -234,9 +247,30 @@ else
 	CCFLAGS += -DJO_GLOBAL_MEMORY_SIZE_FOR_MALLOC=${JO_GLOBAL_MEMORY_SIZE_FOR_MALLOC}
 endif
 
-# Maximum VDP1 commands per frame (1000 by default, see jo/vdp1_command_pipeline.h): smaller to save RAM
+# Maximum VDP1 commands per frame (1000 by default, see jo/vdp1_command_pipeline.h): smaller to save RAM (about 110 bytes
+# of the high work RAM per command with the slave CPU, 40 without, see Documentation/memory.md)
 ifneq (${JO_VDP1_MAX_COMMANDS},)
 	CCFLAGS += -DJO_VDP1_MAX_COMMANDS=${JO_VDP1_MAX_COMMANDS}
+endif
+
+# Maximum files of a directory of the CD (256 by default, see jo/conf.h): 20 bytes of the high work RAM each; the files
+# after it are not found
+ifneq (${JO_FS_MAX_FILES},)
+	CCFLAGS += -DJO_FS_MAX_FILES=${JO_FS_MAX_FILES}
+endif
+
+# The 3D tables of the engine, in the high work RAM (smaller to save RAM, see Documentation/memory.md):
+#   JO_3D_MAX_VERTICES: the points of a mesh drawn by the master CPU (2048 by default, 16 bytes each: 32 KB)
+#   JO_3D_SLAVE_MAX_VERTICES: the same on the slave CPU (1024 by default: 16 KB)
+#   JO_3D_SLAVE_MAX_COMMANDS: the VDP1 commands of the slave CPU (JO_VDP1_MAX_COMMANDS - 40 by default, 34 bytes each)
+ifneq (${JO_3D_MAX_VERTICES},)
+	CCFLAGS += -DJO_3D_MAX_VERTICES=${JO_3D_MAX_VERTICES}
+endif
+ifneq (${JO_3D_SLAVE_MAX_VERTICES},)
+	CCFLAGS += -DJO_3D_SLAVE_MAX_VERTICES=${JO_3D_SLAVE_MAX_VERTICES}
+endif
+ifneq (${JO_3D_SLAVE_MAX_COMMANDS},)
+	CCFLAGS += -DJO_3D_SLAVE_MAX_COMMANDS=${JO_3D_SLAVE_MAX_COMMANDS}
 endif
 
 # Entries of the table of the copies of the vertex indexes (1024 by default: 768 meshes, see jo_3d_set_polygon_indexes()
@@ -336,6 +370,14 @@ ifeq (1,${JO_COMPILE_WITH_LOW_WORK_RAM_CODE})
 	CCFLAGS += -DJO_COMPILE_WITH_LOW_WORK_RAM_CODE
 endif
 
+# JO_LOW_WORK_RAM_FOR_MALLOC = 1: the low work RAM (1 MB, unused by the engine) goes to jo_malloc(), after the high work
+# RAM (the faster one is used first), without the functions of JO_COMPILE_WITH_LOW_WORK_RAM_CODE. Off by default: a program
+# that writes in the low work RAM by itself at fixed addresses would write over the blocks of jo_malloc() (a program that
+# gives it to jo_malloc() with jo_add_memory_zone() keeps working). See Documentation/memory.md
+ifeq (1,${JO_LOW_WORK_RAM_FOR_MALLOC})
+	CCFLAGS += -DJO_LOW_WORK_RAM_FOR_MALLOC
+endif
+
 ifeq (${JO_COMPILE_WITH_DUAL_CPU_MODULE},)
 	CCFLAGS += -DJO_COMPILE_WITH_DUAL_CPU_SUPPORT
 	SRCS += $(JO_ENGINE_SRC_DIR)/slave.c
@@ -366,7 +408,7 @@ endif
 # (jo_engine/cpp_support.cpp). The constructors of the global objects run before main(), before jo_core_init(): they
 # can't call the engine (jo_malloc() and new give JO_NULL there). _CXXFLAGS: options of the game for its C++ files only.
 # A game without .cpp file is compiled as before (the start code finds no constructor).
-# The C++ standard library (libstdc++: the one of GCC 8.4.0 in Compiler/WINDOWS/sh-elf on Windows and Linux, the one of
+# The C++ standard library (libstdc++: the one of GCC 16.2.0 in Compiler/WINDOWS/sh-elf on Windows and Linux, the one of
 # the compiler on macOS): its templates (<vector>, <array>, <algorithm>, <memory>, <optional>, <functional>...), their
 # memory from new (jo_malloc()). The game links only what it uses. No exceptions: an error (at() out of range...) stops
 # the game on the error screen. Not for a game: <iostream>, <thread>, <unordered_map> (float computations), std::string
@@ -386,6 +428,7 @@ ifeq ($(OS), Windows_NT)
 	SHELL = cmd.exe
 	CC=$(COMPILER_DIR)/WINDOWS/bin/sh-elf-gcc.exe
 	CONV=$(COMPILER_DIR)/WINDOWS/bin/sh-elf-objcopy.exe
+	JO_LD_NO_RWX_WARNING = -Wl,--no-warn-rwx-segments
 	CUE_MAKER=JoEngineCueMaker.exe
 	ISO_TO_BIN=JoEngineIsoToBin.exe
 	JO_CXX_LIBS = -lstdc++
@@ -394,6 +437,7 @@ else ifeq ($(shell uname -s), Darwin)
 	ifneq ($(wildcard $(COMPILER_DIR)/MACOS/bin/sh-elf-gcc),)
 		CC=$(COMPILER_DIR)/MACOS/bin/sh-elf-gcc
 		CONV=$(COMPILER_DIR)/MACOS/bin/sh-elf-objcopy
+		JO_LD_NO_RWX_WARNING = -Wl,--no-warn-rwx-segments
 	else
 		CC=sh-elf-gcc
 		CONV=sh-elf-objcopy
@@ -405,21 +449,23 @@ else ifeq ($(shell uname -s), Darwin)
 	ISO_TO_BIN="$(ISO_TO_BIN_EXE)"
 	JO_NEWLIB_INCLUDE = "-I$(COMPILER_DIR)/WINDOWS/sh-elf/include"
 	CCFLAGS += $(JO_NEWLIB_INCLUDE)
-	# C++: the headers and libstdc++ of the compiler (built by build_toolchain.sh), not those of the engine (GCC 8.4.0)
+	# C++: the headers and libstdc++ of the compiler (built by build_toolchain.sh), not those of the engine (Windows and Linux)
 	JO_CXX_LIBS = $(if $(filter-out libstdc++.a,$(shell $(CC) -m2 -print-file-name=libstdc++.a)),-lstdc++)
 else
-	CC=$(COMPILER_DIR)/LINUX/bin/sh-none-elf-gcc-8.2.0
-	CONV=$(COMPILER_DIR)/LINUX/bin/sh-none-elf-objcopy
+	CC=$(COMPILER_DIR)/LINUX/bin/sh-elf-gcc
+	CONV=$(COMPILER_DIR)/LINUX/bin/sh-elf-objcopy
+	JO_LD_NO_RWX_WARNING = -Wl,--no-warn-rwx-segments
 	CUE_MAKER="$(COMPILER_DIR)/LINUX/Other Utilities/JoEngineCueMaker"
 	ISO_TO_BIN="$(COMPILER_DIR)/LINUX/Other Utilities/JoEngineIsoToBin"
 	JO_NEWLIB_INCLUDE = "-I$(COMPILER_DIR)/WINDOWS/sh-elf/include"
 	CCFLAGS += $(JO_NEWLIB_INCLUDE)
-	# C++: the headers and libstdc++ of GCC 8.4.0 in Compiler/WINDOWS/sh-elf (target files, the same for both compilers),
-	# the C headers after them (their <cstdlib>... include the C headers with #include_next). -I, not -isystem: the system
-	# directories of this compiler are C (extern "C" around their headers: "template with C linkage")
-	JO_CXX_INCLUDES = -I"$(COMPILER_DIR)/WINDOWS/sh-elf/include/c++/8.4.0" \
-		-I"$(COMPILER_DIR)/WINDOWS/sh-elf/include/c++/8.4.0/sh-elf" -idirafter "$(COMPILER_DIR)/WINDOWS/sh-elf/include"
+	# C++: the headers and libstdc++ of GCC 16.2.0 in Compiler/WINDOWS/sh-elf (target files, the same for both compilers),
+	# the C headers after them (their <cstdlib>... include the C headers with #include_next)
+	JO_CXX_INCLUDES = -I"$(COMPILER_DIR)/WINDOWS/sh-elf/include/c++/16.2.0" \
+		-I"$(COMPILER_DIR)/WINDOWS/sh-elf/include/c++/16.2.0/sh-elf" -idirafter "$(COMPILER_DIR)/WINDOWS/sh-elf/include"
 	JO_CXX_LIBS = "$(COMPILER_DIR)/WINDOWS/sh-elf/lib/libstdc++.a"
+	# The C library (newlib) of Compiler/WINDOWS/sh-elf too
+	LIBS += -L"$(COMPILER_DIR)/WINDOWS/sh-elf/lib"
 endif
 
 ASSETS_DIR=./cd
@@ -443,22 +489,21 @@ CCFLAGS += -W -Wall -Wshadow -Wbad-function-cast -Winline -Wcomment -Wsign-compa
 
 # Link time optimization: the functions of the engine are inlined in the game (and the reverse)
 CCFLAGS += -flto
-ifneq ($(OS), Windows_NT)
-ifeq ($(shell uname -s), Darwin)
-# Recent GCC versions (macOS toolchain) don't inline some functions declared inline in .c files
-CCFLAGS += -Wno-inline
-endif
-endif
 
 LDFLAGS = -m2
 # Link: the same -O2 -flto as the compilation (as GCC recommends), and each function and variable in its own section
 # with --gc-sections: the code that the LTO makes useless (a function inlined everywhere, the table of a removed
 # function) is not linked (jo.linker keeps the start code with KEEP())
-LDFLAGS += -O2 -flto -ffunction-sections -fdata-sections -Wl,--gc-sections
+# -flto-partition=one: the whole game optimized in one part (the parts are compiled one after the other without the job
+# server of make, as on Windows: a warning of the link for each build)
+LDFLAGS += -O2 -flto -flto-partition=one -ffunction-sections -fdata-sections -Wl,--gc-sections
+# The program of the Saturn is one block of code and data (no memory protection): no warning of the linker (binutils
+# 2.39 and later) for its segment both writable and executable. (Not given to an older sh-elf-gcc of the PATH on macOS)
+LDFLAGS += $(JO_LD_NO_RWX_WARNING)
 LDFLAGS +=-Xlinker -T$(LDFILE) -Xlinker -Map \
           -Xlinker $(MPFILE) -Xlinker -e -Xlinker ___Start -nostartfiles
 ifneq ($(OS), Windows_NT)
-LIBS += -L.$(COMPILER_DIR)/LINUX/sh-elf/sh-elf/lib/ -Wl,--relax -lgcc
+LIBS += -Wl,--relax -lgcc
 endif
 DFLAGS =
 

@@ -56,6 +56,12 @@
  *    "MATL"  u32 count, then count x jo_3d_material (32 bytes)                 Materials
  *    "TEXT"  u32 count, then count x char[16]                                  Textures: names (the embedded textures, or
  *                                                                            the files on the CD: .BIN or .TGA)
+ *    "MLUT"  u32 count (materials), then count x s16 (+ pad)                   (optional) The color lookup table of each
+ *                                                                            material: the index in "TEXT" of a 16 colors
+ *                                                                            texture whose table it takes (-1: the
+ *                                                                            table of its own texture). The same pixels
+ *                                                                            in several colors, like the palettes of the
+ *                                                                            VDP1 (a table alone: a texture of 8 x 1)
  *    "NTAB"  u32 count, then count x (fixed x, fixed y, fixed z)               Normals (OBJ vn)
  *    "CNRM"  u32 count (4 x polygons), then count x u16 (+ pad)                Normal of each corner of each polygon
  *    "VCOL"  u32 count (points), then count x (fixed r, fixed g, fixed b)      Vertex colors (OBJ v x y z r g b), 1.0 = 0x10000
@@ -170,7 +176,7 @@ typedef struct
 /** @brief jo_3d_animation.flags: the last key goes back to the first one */
 # define JO_3D_ANIMATION_LOOP                   (1 << 0)
 /** @brief Ticks of the animations per second (the time of jo_3d_model_get_pose()) */
-# define JO_3D_ANIMATION_TICKS_PER_SECOND       (60)
+# define JO_3D_ANIMATION_TICKS_PER_SECOND       (JO_CORE_TICKS_PER_SECOND)
 
 /** @brief Bone of a rigid skeleton (the same layout as the file: 32 bytes) */
 typedef struct
@@ -252,6 +258,9 @@ typedef struct
     unsigned short                          *polygon_materials; // Material of each polygon
     unsigned int                            texture_count;
     int                                     *textures;          // Sprite ids
+    short                                   *material_luts;     // The texture whose color lookup table each material
+                                                                // takes ("MLUT" chunk: an index in textures, -1: its
+                                                                // own), JO_NULL: none
     unsigned int                            normal_count;       // 0: no normals
     jo_pos3D_fixed                          *normals;
     unsigned short                          *corner_normals;    // 4 per polygon: index in normals (JO_NULL: none)
@@ -548,9 +557,9 @@ void                                        jo_3d_pose_blend(const jo_3d_model *
  *  @param pose Pose (JO_NULL: the pose of the OBJ)
  *  @param callback Called after each bone is drawn, with the matrix of the bone (JO_NULL: none)
  *  @param param Parameter of the callback
- *  @remarks With a skin ("SKIN", jo_model.py by default when polygons join 2 bones): the points near a joint follow both
- *           bones (computed for each draw in a buffer of the model, see model->morph_draw), the skin bends instead of
- *           folding like rigid parts
+ *  @remarks With a skin ("SKIN", jo_model.py by default when polygons join 2 bones, or the weights of a glTF file): the
+ *           points near a joint follow both bones (computed for each draw in a buffer of the model, see
+ *           model->morph_draw), the skin bends instead of folding like rigid parts
  */
 void                                        jo_3d_model_draw_pose(const jo_3d_model * const model, const jo_3d_pose * const pose,
                                                                   const jo_3d_bone_callback callback, void * const param);
@@ -587,6 +596,13 @@ int                                         jo_3d_model_find_morph(const jo_3d_m
  *  @return Ticks (1/60 s): a loop goes back to its first frame at this time, the other ones stay on their last frame
  */
 int                                         jo_3d_model_morph_duration(const jo_3d_model * const model, const int morph);
+
+/** @brief Memory of the animations of a model: its vertex animations, and its skeleton (the bones, the keys of the
+ *  animations, the skin)
+ *  @param model Model
+ *  @return Bytes
+ */
+unsigned int                                jo_3d_model_animation_size(const jo_3d_model * const model);
 
 /** @brief Draw a model with the current matrix, its points at a time of a vertex animation (the 2 frames around it are
  *  interpolated)

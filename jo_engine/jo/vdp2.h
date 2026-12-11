@@ -689,6 +689,29 @@ int                                 *jo_vdp2_enable_nbg1_line_scroll_xy(void);
  */
 int                                 *jo_vdp2_next_nbg1_line_scroll_xy(void);
 
+/** @brief A band of lines of jo_vdp2_set_nbg1_line_scroll_bands() */
+typedef struct
+{
+    /** @brief Lines of the band */
+    int                             lines;
+    /** @brief The speed of its first line: a part of the camera (JO_FIXED_1: the camera, JO_FIXED_1 / 4: a quarter) */
+    jo_fixed                        top_speed;
+    /** @brief The speed at its end: the speeds of its lines go from top_speed to it (the same: a band at one speed) */
+    jo_fixed                        bottom_speed;
+}                                   jo_line_scroll_band;
+
+/** @brief Scroll NBG1 by bands of lines, each one at its own speed (a parallax in one screen: clouds, mountains, a sea)
+ *  @param bands The bands from the top of the screen; the lines after them take the speed of the end of the last one
+ *  @param count Bands
+ *  @param x Horizontal position of the camera (pixels)
+ *  @param y Vertical position of the camera (pixels)
+ *  @return false when there is no table (see jo_vdp2_next_nbg1_line_scroll_xy())
+ *  @remarks Once per frame, in a frame callback of jo_core_run(), after jo_vdp2_enable_nbg1_line_scroll_xy(): fills the table
+ *  of jo_vdp2_next_nbg1_line_scroll_xy(). The image of NBG1 must hold every line shown (a map repeated, see
+ *  jo_tilemap_show_layer()). One division per band, one multiplication per line (the camera at less than 32768 pixels)
+ */
+bool                                jo_vdp2_set_nbg1_line_scroll_bands(const jo_line_scroll_band * const bands, const int count, const int x, const int y);
+
 /** @brief Compute NBG1 horizontal line scroll effect using specific offset
  *  @param offset Offset in scroll table returned by jo_vdp2_enable_nbg1_line_scroll()
  */
@@ -999,6 +1022,23 @@ void    jo_vdp2_set_sprite_priorities(const unsigned char p0, const unsigned cha
  *  @remarks Call it after jo_vdp2_enable_blend(JO_SPRITE_SCREEN, ...)
  */
 void    jo_vdp2_set_sprite_blend_ratios(const unsigned char r0, const unsigned char r1, const unsigned char r2, const unsigned char r3);
+
+/** @brief The blend ratios of the sprites in the fine mode (see jo_vdp2_set_sprite_fine_blend()) */
+# define JO_VDP2_SPRITE_FINE_RATIOS     (8)
+
+/** @brief 8 blend ratios of the sprites instead of 4 (the sprite type 2 of the VDP2: the bits 13-11 of a palette color choose
+ *  its ratio, the bit 14 its priority register: 2 registers instead of 4): a smoother fade of the far scenery (see
+ *  jo_3d_set_fade_levels())
+ *  @param fine true: 8 ratios (jo_vdp2_set_sprite_blend_ratio()), false: 4 (the default)
+ *  @remarks Not with jo_vdp2_blend_sprites_of_priority() on the priorities 2 and 3. The 320 and 352 pixels modes only
+ */
+void    jo_vdp2_set_sprite_fine_blend(const bool fine);
+
+/** @brief One blend ratio of the sprites (see jo_vdp2_set_sprite_blend_ratios(), jo_vdp2_set_sprite_fine_blend())
+ *  @param index 0 to 3, 0 to JO_VDP2_SPRITE_FINE_RATIOS - 1 in the fine mode
+ *  @param ratio 0 (opaque) to JO_VDP2_BLEND_RATIO_MAX
+ */
+void    jo_vdp2_set_sprite_blend_ratio(const int index, const unsigned char ratio);
 
 /*
 ** Special colors: some colors of a palette screen have their own priority or their own transparency

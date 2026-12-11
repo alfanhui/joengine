@@ -1832,6 +1832,30 @@ static  __jo_force_inline jo_fixed  jo_3d_get_projection_distance(void)
     return (__jo_vdp1_projection_distance);
 }
 
+/** @brief A point of the view of a first person camera in the world: the muzzle of the weapon held, a lamp in the hand, the
+ *  direction through the crosshair (see jo_3d_world_to_view())
+ *  @param eye Position of the camera (world), JO_NULL: a direction (turned only)
+ *  @param yaw Turn of the camera to the left or the right (degrees: 0 looks along +Z, a positive yaw turns +Z toward +X)
+ *  @param pitch Turn up or down (degrees: a positive pitch looks down, +Z toward +Y)
+ *  @param view Point of the view (x right, y down, z forward, Q16.16)
+ *  @param world The point in the world (output)
+ *  @remarks The camera turned by the pitch then by the yaw (jo_3d_rotate_matrix_y(-yaw) then jo_3d_rotate_matrix_x(-pitch)
+ *  for its matrix)
+ */
+void                                jo_3d_view_to_world(const jo_pos3D_fixed * const eye, const int yaw, const int pitch,
+                                                        const jo_pos3D_fixed * const view, jo_pos3D_fixed * const world);
+
+/** @brief A point of the world in the view of a first person camera (the inverse of jo_3d_view_to_world()): where a target
+ *  is seen, the turn of the weapon toward it
+ *  @param eye Position of the camera (world), JO_NULL: a direction (turned only)
+ *  @param yaw Turn of the camera (degrees, see jo_3d_view_to_world())
+ *  @param pitch Turn up or down (degrees)
+ *  @param world Point of the world (Q16.16)
+ *  @param view The point in the view (output: x right, y down, z forward)
+ */
+void                                jo_3d_world_to_view(const jo_pos3D_fixed * const eye, const int yaw, const int pitch,
+                                                        const jo_pos3D_fixed * const world, jo_pos3D_fixed * const view);
+
 /** @brief Check if a sphere (in the view space) can be seen (view frustum of the screen)
  *  @param center Center of the sphere in the view space (see jo_3d_transform_point())
  *  @param radius Radius (Q16.16)
@@ -1864,6 +1888,29 @@ bool                                jo_3d_is_bounding_sphere_seen(const jo_pos3D
 /** @brief jo_3d_is_bounding_sphere_seen() for the slave CPU: its matrix, its window, its projection (see jo_3d_slave_begin()) */
 bool                                jo_3d_slave_is_bounding_sphere_seen(const jo_pos3D_fixed * const center, const jo_fixed radius);
 
+/** @brief Smallest size on the screen of the objects tested by jo_3d_is_bounding_sphere_seen(), jo_3d_is_bounding_box_seen(),
+ *  jo_3d_is_sphere_visible() (and their versions for the slave CPU), so of the models drawn by jo_3d_model_draw(): a smaller
+ *  object (far away) is not drawn
+ *  @param pixels Size (Q16.16 pixels: the diameter of the sphere, the longest side of the box on the screen), 0: none
+ *  @remarks JO_FIXED_1 by default: the objects smaller than a pixel. The objects that must stay seen as a dot (lights far
+ *           away) are drawn without the test, or with the size set to 0 for them
+ *  @remarks Tested last (after the sides of the view): only the objects on the screen pay for it, a few products
+ */
+void                                jo_3d_set_min_screen_size(const jo_fixed pixels);
+
+/** @brief Check if the oriented bounding box of an object (in its own space) can be seen with the current matrix in the
+ *  current window: the same planes as jo_3d_is_bounding_sphere_seen(), but tighter for the long or flat objects
+ *  @param center Center of the box (the space of the object: the current matrix transforms it)
+ *  @param half_size Half sizes on x, y and z (Q16.16, the space of the object), one below 0: always seen
+ *  @return true if a part of the box may be in the view (the test is conservative)
+ *  @remarks About 20 products more than jo_3d_is_bounding_sphere_seen(): still much less than the vertices of a model
+ *  @remarks jo_3d_mesh_get_bounding_box() gives the box of a mesh
+ */
+bool                                jo_3d_is_bounding_box_seen(const jo_pos3D_fixed * const center, const jo_pos3D_fixed * const half_size);
+
+/** @brief jo_3d_is_bounding_box_seen() for the slave CPU: its matrix, its window, its projection (see jo_3d_slave_begin()) */
+bool                                jo_3d_slave_is_bounding_box_seen(const jo_pos3D_fixed * const center, const jo_pos3D_fixed * const half_size);
+
 /** @brief A rectangle of the screen (pixels, the edges are in it) */
 typedef struct
 {
@@ -1894,6 +1941,15 @@ bool                                jo_3d_get_view_rect(jo_3d_rect * const rect)
  *  of the view
  */
 int                                 jo_3d_mesh_get_bounding_sphere(const jo_3d_mesh * const mesh, jo_pos3D_fixed * const center);
+
+/** @brief Bounding box of the points of a mesh
+ *  @param mesh Mesh
+ *  @param center Center of the box (output, in the space of the mesh)
+ *  @param half_size Half sizes on x, y and z (output, one more than the points: they are rounded to whole units)
+ *  @remarks Computed once (when the mesh is loaded), then used with jo_3d_is_bounding_box_seen()
+ */
+void                                jo_3d_mesh_get_bounding_box(const jo_3d_mesh * const mesh, jo_pos3D_fixed * const center,
+                                                                jo_pos3D_fixed * const half_size);
 
 /** @brief Plane of a polygon for the rays (see jo_3d_mesh_create_ray_planes()): the normal and its distance, without the
  *  vertices (the models are in the slow work RAM) */
@@ -1967,6 +2023,8 @@ bool                                jo_3d_draw_standing_sprite(const int sprite_
 
 /** @brief Levels of the fade (the color calculation ratios 1 to 3 of the sprites, see jo_vdp2_set_sprite_blend_ratios()) */
 # define JO_3D_FADE_LEVELS                  (3)
+/** @brief Levels of the fine fade (the ratios 1 to 7: bits 13 to 11, see jo_3d_set_fade_levels()) */
+# define JO_3D_FADE_FINE_LEVELS             (7)
 /** @brief Bit of the level in the color code of a sprite (sprite type 3: its color calculation bits 12 and 11) */
 # define JO_3D_FADE_LEVEL_SHIFT             (11)
 
@@ -1990,6 +2048,16 @@ bool                                jo_3d_set_sprite_fade(const int sprite_id, c
  *  @remarks The slave CPU takes them at jo_3d_slave_begin() (see jo_3d_slave_set_fade_distances())
  */
 void                                jo_3d_set_fade_distances(const jo_fixed start, const jo_fixed end);
+
+/** @brief The levels of the fade of the sprites: JO_3D_FADE_LEVELS (default) or JO_3D_FADE_FINE_LEVELS (smoother steps: the
+ *  VDP2 in its fine blend, jo_vdp2_set_sprite_fine_blend(true), and the ratios 1 to 7 set with jo_vdp2_set_sprite_blend_ratio())
+ *  @param levels JO_3D_FADE_LEVELS or JO_3D_FADE_FINE_LEVELS
+ *  @remarks Before jo_3d_set_fade_distances()
+ */
+void                                jo_3d_set_fade_levels(const int levels);
+
+/** @brief The levels of the fade (see jo_3d_set_fade_levels()) */
+int                                 jo_3d_get_fade_levels(void);
 
 /** @brief Create an empty mesh made of shared points and polygons (indexes of the points)
  *  @param point_count Point count
@@ -2165,10 +2233,11 @@ void                                jo_3d_slave_set_scale_fixed(const jo_fixed x
 
 /** @brief Draw some ranges of polygons of a mesh on the slave CPU, without copying them (see jo_3d_mesh_draw_ranges())
  *  @param mesh Mesh
- *  @param point_count Number of points used by these polygons (1024 at most)
+ *  @param point_count Number of points used by these polygons (JO_3D_SLAVE_MAX_VERTICES at most)
  *  @param ranges Ranges of polygons
  *  @param range_count Number of ranges
- *  @return false if the command table of the slave CPU is full (960 commands) or a polygon uses a point after point_count
+ *  @return false if the command table of the slave CPU is full (JO_3D_SLAVE_MAX_COMMANDS) or a polygon uses a point after
+ *  point_count
  */
 bool                                jo_3d_slave_mesh_draw_ranges(const jo_3d_mesh * const mesh, const unsigned int point_count,
                                                                  const jo_3d_polygon_range * const ranges, const int range_count);
@@ -2179,8 +2248,8 @@ bool                                __jo_3d_slave_draw_ranges_from(const jo_3d_m
                                                                    const jo_3d_polygon_range * const ranges, const int range_count);
 
 /** @brief Draw a mesh on the slave CPU (call it on the slave CPU, between jo_3d_slave_begin() and jo_3d_slave_end())
- *  @param mesh Mesh (1024 points at most, JO_3D_SLAVE_MAX_VERTICES)
- *  @return false if the command table of the slave CPU is full (960 commands)
+ *  @param mesh Mesh (JO_3D_SLAVE_MAX_VERTICES points at most, 1024 by default, see jo_engine_makefile)
+ *  @return false if the command table of the slave CPU is full (JO_3D_SLAVE_MAX_COMMANDS, 960 by default)
  */
 static  __jo_force_inline bool      jo_3d_slave_mesh_draw(const jo_3d_mesh * const mesh)
 {

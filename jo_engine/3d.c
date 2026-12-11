@@ -35,6 +35,7 @@
 #include "jo/sega_saturn.h"
 #include "jo/smpc.h"
 #include "jo/core.h"
+#include "jo/tate.h"
 #include "jo/tools.h"
 #include "jo/malloc.h"
 #include "jo/colors.h"
@@ -46,6 +47,7 @@
 #include "jo/3d.h"
 #include "jo/profile.h"
 #include "jo/dsp.h"
+#include "jo/vdp2.h"
 #include "dsp_xform.h"
 #include "internal/core.h"
 #include "internal/vdp1_command_pipeline.h"
@@ -75,7 +77,11 @@ static int                          __jo_sprite_quad_count = 0;
 ** INTERNAL MACROS
 */
 # define JO_3D_MATRIX_STACK_DEPTH           (20)
+/** @brief Points of a mesh drawn by the master CPU at most (16 bytes each in the high work RAM, see jo_engine_makefile) */
+#ifndef JO_3D_MAX_VERTICES
 # define JO_3D_MAX_VERTICES                 (2048)
+#endif
+_Static_assert(JO_3D_MAX_VERTICES >= 64 && JO_3D_MAX_VERTICES <= 65535, "JO_3D_MAX_VERTICES: 64 to 65535");
 # define JO_3D_CURRENT_MATRIX               (__jo_3d_matrix_stack[__jo_3d_matrix_level])
 /** @brief Lighting: neutral brightness level (gouraud table index) */
 # define JO_3D_LIGHT_NEUTRAL_LEVEL          (16)
@@ -166,6 +172,7 @@ static  __jo_force_inline void              jo_3d_copy_matrix(jo_fixed (* const 
 {
     register int                            i;
 
+#pragma GCC unroll 4
     for (JO_ZERO(i); i < 4; ++i)
     {
         dst[i][0] = src[i][0];
@@ -236,12 +243,16 @@ static jo_3d_view_position                  __jo_3d_view[JO_3D_MAX_VERTICES] JO_
 /** @brief Fog: bits of the fraction of a step of the curve (see jo_3d_fog_factor()) */
 # define JO_3D_FOG_FRACTION_BITS            (8)
 # define JO_3D_FOG_FRACTION_MASK            ((1 << JO_3D_FOG_FRACTION_BITS) - 1)
+# if JO_3D_FOG_FRACTION_BITS != 8
+#  error "The fog shifts its fractions by jo_shift_right8() (see jo_3d_fog_factor(), jo_3d_apply_fog())"
+# endif
 /** @brief Fog: shortest distance between its start and its end (Q16.16, see jo_3d_set_fog()) */
 # define JO_3D_FOG_MIN_RANGE                (JO_FIXED_1)
 /** @brief Fog: colors of a 16 colors texture (4 bits a pixel, see jo_3d_lut_mean_color()) */
 # define JO_3D_FOG_LUT_COLORS               (16)
 # define JO_3D_FOG_PIXEL_BITS               (4)
 # define JO_3D_FOG_PIXEL_MASK               (JO_3D_FOG_LUT_COLORS - 1)
+# define JO_3D_FOG_PIXELS_PER_WORD          (32 / JO_3D_FOG_PIXEL_BITS)
 /** @brief Fog: vertices of a polygon and components of a color (see jo_3d_apply_fog()) */
 # define JO_3D_FOG_VERTICES                 (4)
 # define JO_3D_FOG_COMPONENTS               (3)
@@ -256,6 +267,7 @@ typedef struct
     jo_fixed                                end;
     unsigned int                            scale;              // (depth - start) x scale >> 32: the step of the curve (Q8)
     unsigned short                          curve[JO_3D_FOG_CURVE_POINTS];
+    bool                                    curve_set;          // A curve was chosen (see jo_3d_set_fog_curve())
 }                                           jo_3d_fog;
 #endif
 
@@ -1032,7 +1044,7 @@ static const unsigned short                 __jo_3d_fog_curves[JO_3D_FOG_SQUARED
     {0,  1,  4,   9,  16,  25,  36,  49,  64,  81, 100, 121, 144, 169, 196, 225, 256}
 };
 
-static jo_3d_fog                            __jo_3d_fog = {false, true, 0, 0, 0, 0, {0}};
+static jo_3d_fog                            __jo_3d_fog = {false, true, 0, 0, 0, 0, {0}, false};
 /** @brief The gouraud tables of the fog: address / 8 of the first one, tables of a frame (see JO_3D_CLIP_GOURAUD_SETS) */
 static unsigned short                       __jo_3d_fog_tables = 0;
 static unsigned int                         __jo_3d_fog_tables_per_frame = 0;
@@ -1317,10 +1329,31 @@ static  __jo_force_inline void              jo_3d_transform_vector(jo_fixed colu
  */
 static void                                 jo_3d_matrix_translate(jo_fixed (* const m)[3], const jo_fixed x, const jo_fixed y, const jo_fixed z)
 {
+    const jo_fixed                          translation[3] = {x, y, z};
     register int                            i;
 
     for (JO_ZERO(i); i < 3; ++i)
-        m[3][i] += (jo_fixed)(((long long)x * m[0][i] + (long long)y * m[1][i] + (long long)z * m[2][i]) >> 16);
+    {
+        const jo_fixed                      *axis = translation;
+        const jo_fixed                      *column = &m[0][i];
+        jo_fixed                            high;
+        jo_fixed                            delta;
+
+        // MAC.L advances four bytes. Skip the other two columns to reach the next row.
+        __asm__ ("clrmac\n\t"
+                 "mac.l @%2+, @%3+\n\t"
+                 "add #8, %3\n\t"
+                 "mac.l @%2+, @%3+\n\t"
+                 "add #8, %3\n\t"
+                 "mac.l @%2+, @%3+\n\t"
+                 "sts mach, %0\n\t"
+                 "sts macl, %1\n\t"
+                 "xtrct %0, %1"
+                 : "=&r" (high), "=&r" (delta), "+r" (axis), "+r" (column)
+                 : "m" (translation)
+                 : "mach", "macl", "memory");
+        m[3][i] += delta;
+    }
 }
 
 void                                        __jo_3d_translate(const jo_fixed x, const jo_fixed y, const jo_fixed z)
@@ -1350,6 +1383,22 @@ void                                        __jo_3d_scale(const jo_fixed x, cons
     jo_3d_matrix_scale(JO_3D_CURRENT_MATRIX, x, y, z);
 }
 
+/* Keep the middle 32 bits of each Q32 product before adding or subtracting. */
+static __jo_force_inline jo_fixed          jo_3d_rotation_mult(const jo_fixed x, const jo_fixed y)
+{
+    jo_fixed                                high;
+    jo_fixed                                product;
+
+    __asm__ ("dmuls.l %2, %3\n\t"
+             "sts mach, %0\n\t"
+             "sts macl, %1\n\t"
+             "xtrct %0, %1"
+             : "=&r" (high), "=&r" (product)
+             : "r" (x), "r" (y)
+             : "mach", "macl");
+    return (product);
+}
+
 /** @brief Rotate the rows a and b of a matrix (see jo_3d_matrix_rotate(): inlined with constant rows, the bones of a skeleton) */
 static  __jo_force_inline void              jo_3d_matrix_rotate_rows(jo_fixed (* const m)[3], const int a, const int b, const jo_angle angle)
 {
@@ -1359,14 +1408,13 @@ static  __jo_force_inline void              jo_3d_matrix_rotate_rows(jo_fixed (*
     jo_fixed                                vb;
     register int                            i;
 
-    s = jo_sin_angle(angle);
-    c = jo_cos_angle(angle);
+    jo_sincos_angle(angle, &s, &c);
     for (JO_ZERO(i); i < 3; ++i)
     {
         va = m[a][i];
         vb = m[b][i];
-        m[a][i] = jo_fixed_mult(va, c) + jo_fixed_mult(vb, s);
-        m[b][i] = jo_fixed_mult(vb, c) - jo_fixed_mult(va, s);
+        m[a][i] = jo_3d_rotation_mult(va, c) + jo_3d_rotation_mult(vb, s);
+        m[b][i] = jo_3d_rotation_mult(vb, c) - jo_3d_rotation_mult(va, s);
     }
 }
 
@@ -1473,6 +1521,59 @@ void                                        jo_3d_set_mirror(const bool mirror)
     __jo_3d_master.mirror = mirror;
 }
 
+void                                        jo_3d_view_to_world(const jo_pos3D_fixed * const eye, const int yaw, const int pitch,
+                                                                const jo_pos3D_fixed * const view, jo_pos3D_fixed * const world)
+{
+    const jo_fixed                          cp = jo_cos(pitch);
+    const jo_fixed                          sp = jo_sin(pitch);
+    const jo_fixed                          cy = jo_cos(yaw);
+    const jo_fixed                          sy = jo_sin(yaw);
+    const jo_fixed                          vx = view->x;
+    jo_fixed                                fy;
+    jo_fixed                                fz;
+
+    // (around X by the pitch, then around Y by the yaw)
+    fy = jo_fixed_mult(view->y, cp) + jo_fixed_mult(view->z, sp);
+    fz = jo_fixed_mult(view->z, cp) - jo_fixed_mult(view->y, sp);
+    world->x = jo_fixed_mult(vx, cy) + jo_fixed_mult(fz, sy);
+    world->y = fy;
+    world->z = jo_fixed_mult(fz, cy) - jo_fixed_mult(vx, sy);
+    if (eye != JO_NULL)
+    {
+        world->x += eye->x;
+        world->y += eye->y;
+        world->z += eye->z;
+    }
+}
+
+void                                        jo_3d_world_to_view(const jo_pos3D_fixed * const eye, const int yaw, const int pitch,
+                                                                const jo_pos3D_fixed * const world, jo_pos3D_fixed * const view)
+{
+    const jo_fixed                          cp = jo_cos(pitch);
+    const jo_fixed                          sp = jo_sin(pitch);
+    const jo_fixed                          cy = jo_cos(yaw);
+    const jo_fixed                          sy = jo_sin(yaw);
+    jo_fixed                                dx;
+    jo_fixed                                dy;
+    jo_fixed                                dz;
+    jo_fixed                                fz;
+
+    dx = world->x;
+    dy = world->y;
+    dz = world->z;
+    if (eye != JO_NULL)
+    {
+        dx -= eye->x;
+        dy -= eye->y;
+        dz -= eye->z;
+    }
+    // (back around Y by the yaw, then around X by the pitch)
+    fz = jo_fixed_mult(dx, sy) + jo_fixed_mult(dz, cy);
+    view->x = jo_fixed_mult(dx, cy) - jo_fixed_mult(dz, sy);
+    view->z = jo_fixed_mult(dy, sp) + jo_fixed_mult(fz, cp);
+    view->y = jo_fixed_mult(dy, cp) - jo_fixed_mult(fz, sp);
+}
+
 /** @brief Multiply the current matrix by m (current = current * m)
  *  @param m Matrix
  */
@@ -1496,8 +1597,10 @@ static void                                 jo_3d_multiply_current_matrix(jo_3d_
     c[3][2] += translation[2];
 }
 
-void                                        __jo_3d_look_at(const jo_fixed * const camera, const jo_fixed * const target, const jo_angle angle)
+void                                        __jo_3d_look_at(const jo_fixed * const camera, const jo_fixed * const target, const jo_angle z_angle)
 {
+    // (the vertical screen: the view turned by a quarter of a turn, see jo_tate_set())
+    const jo_angle                          angle = __jo_tate_angle(z_angle);
     jo_pos3D_fixed                          f;
     jo_pos3D_fixed                          r;
     jo_pos3D_fixed                          u;
@@ -1610,6 +1713,65 @@ typedef struct
     const jo_pos3D_fixed                    *direction;     // Light direction in view space (see jo_3d_cpu_context)
 }                                           jo_3d_light_context;
 
+/** @brief Dot product of 2 vectors of 3 jo_fixed in Q32, summed on 64 bits by the MAC unit
+ *  @param a Vector
+ *  @param b Vector
+ *  @param high Output: high word of the sum
+ *  @param low Output: low word of the sum
+ */
+static  __jo_force_inline void              jo_3d_mac_dot(const jo_fixed * const a, const jo_fixed * const b, unsigned int * const high, unsigned int * const low)
+{
+    const jo_fixed                          *p;
+    const jo_fixed                          *q;
+
+    p = a;
+    q = b;
+    __asm__ ("clrmac\n\t"
+             "mac.l @%2+, @%3+\n\t"
+             "mac.l @%2+, @%3+\n\t"
+             "mac.l @%2+, @%3+\n\t"
+             "sts mach, %0\n\t"
+             "sts macl, %1"
+             : "=r" (*high), "=r" (*low), "+r" (p), "+r" (q)
+             :
+             : "mach", "macl", "memory");
+}
+
+/** @brief A dot product of rows in Q32 fits in a jo_fixed when its high word + 2^15 is under 2^16 (see jo_3d_row_product()) */
+# define JO_3D_ROW_PRODUCT_HALF_RANGE       (0x8000u)
+# define JO_3D_ROW_PRODUCT_RANGE_MASK       (0xFFFFu)
+/** @brief Squared scales within this distance of 1 (Q16.16): the root and its inverse without the divider (see
+ *  jo_3d_prepare_light()) */
+# define JO_3D_NEAR_UNIT_SCALE              (256u)
+
+/** @brief A dot product of 2 rows of a matrix in Q16.16 (64 bits by the MAC unit, >> 16, as the products of long long)
+ *  @param a Row
+ *  @param b Row
+ *  @param value Output: the dot product (the squared length if a and b are the same row)
+ *  @return false if it doesn't fit in a jo_fixed (then not a uniform scale, see jo_3d_prepare_light())
+ */
+static  __jo_force_inline bool              jo_3d_row_product(const jo_fixed * const a, const jo_fixed * const b, jo_fixed * const value)
+{
+    unsigned int                            high;
+    unsigned int                            low;
+
+    jo_3d_mac_dot(a, b, &high, &low);
+    // (in a jo_fixed: the high word between -2^15 and 2^15 - 1; a squared length over JO_FIXED_MAX: not a uniform scale)
+    if (high + JO_3D_ROW_PRODUCT_HALF_RANGE > JO_3D_ROW_PRODUCT_RANGE_MASK)
+        return (false);
+    *value = (jo_fixed)((high << 16) | (low >> 16));
+    return (true);
+}
+
+/** @brief |x| <= tolerance (unsigned: no overflow)
+ *  @param x Value (a signed value as unsigned)
+ *  @param tolerance Tolerance (under 2^31)
+ */
+static  __jo_force_inline bool              jo_3d_is_within(const unsigned int x, const unsigned int tolerance)
+{
+    return (x + tolerance <= JO_MULT_BY_2(tolerance));
+}
+
 /** @brief Prepare the lighting of an object
  *  @param context Output
  *  @remarks n' = M n, so n'.l = n.(M^T l): the light is transformed once in model space.
@@ -1618,35 +1780,36 @@ typedef struct
 static __attribute__((noinline)) void       jo_3d_prepare_light(jo_3d_light_context *context, jo_fixed (* const matrix)[3])
 {
     jo_fixed                                (*m)[3];
-    long long                               s0;
-    long long                               s1;
-    long long                               s2;
-    long long                               d01;
-    long long                               d02;
-    long long                               d12;
-    long long                               tolerance;
+    jo_fixed                                s[3];
+    jo_fixed                                d[3];
+    unsigned int                            tolerance;
     long long                               c[3][3];
     long long                               biggest;
     jo_fixed                                scale;
+    jo_fixed                                e;
     int                                     i;
     int                                     j;
 
     m = matrix;
     context->ready = true;
     jo_3d_get_columns(m, context->columns);
-    s0 = jo_3d_squared_length((const jo_pos3D_fixed *)m[0]);
-    s1 = jo_3d_squared_length((const jo_pos3D_fixed *)m[1]);
-    s2 = jo_3d_squared_length((const jo_pos3D_fixed *)m[2]);
-    d01 = ((long long)m[0][0] * m[1][0] + (long long)m[0][1] * m[1][1] + (long long)m[0][2] * m[1][2]) >> 16;
-    d02 = ((long long)m[0][0] * m[2][0] + (long long)m[0][1] * m[2][1] + (long long)m[0][2] * m[2][2]) >> 16;
-    d12 = ((long long)m[1][0] * m[2][0] + (long long)m[1][1] * m[2][1] + (long long)m[1][2] * m[2][2]) >> 16;
-    // (relative to the scale: 1/256 of |row 0|², the absolute tolerance of a scale of 1. A small flattened model (0.06,
-    // 0.03, 0.06) passed as uniform, its normals were lit as the ones of a sphere)
-    // (s0 >= 0: a logical shift, not ___ashiftrt_r4_8 of libgcc)
-    tolerance = JO_MAX((long long)((unsigned long long)s0 >> 8), 1);
-    context->uniform_scale = s0 > 0 && s0 <= JO_FIXED_MAX &&
-                             JO_ABS(s1 - s0) <= tolerance && JO_ABS(s2 - s0) <= tolerance &&
-                             JO_ABS(d01) <= tolerance && JO_ABS(d02) <= tolerance && JO_ABS(d12) <= tolerance;
+    // (the squared lengths and the dot products of the rows in Q32 by the MAC unit, >> 16: the uniform scale needs each of
+    // them in a jo_fixed, s0 > 0, |s1 - s0|, |s2 - s0| and |dij| within s0 / 256)
+    context->uniform_scale = jo_3d_row_product(m[0], m[0], &s[0]) && s[0] > 0 &&
+                             jo_3d_row_product(m[1], m[1], &s[1]) && jo_3d_row_product(m[2], m[2], &s[2]) &&
+                             jo_3d_row_product(m[0], m[1], &d[0]) && jo_3d_row_product(m[0], m[2], &d[1]) &&
+                             jo_3d_row_product(m[1], m[2], &d[2]);
+    if (context->uniform_scale)
+    {
+        // (relative to the scale: 1/256 of |row 0|², the absolute tolerance of a scale of 1. A small flattened model (0.06,
+        // 0.03, 0.06) passed as uniform, its normals were lit as the ones of a sphere)
+        tolerance = JO_MAX((unsigned int)s[0] >> 8, 1u);
+        context->uniform_scale = jo_3d_is_within((unsigned int)(s[1] - s[0]), tolerance) &&
+                                 jo_3d_is_within((unsigned int)(s[2] - s[0]), tolerance) &&
+                                 jo_3d_is_within((unsigned int)d[0], tolerance) &&
+                                 jo_3d_is_within((unsigned int)d[1], tolerance) &&
+                                 jo_3d_is_within((unsigned int)d[2], tolerance);
+    }
     if (!context->uniform_scale)
     {
         // A scale that is not uniform: a normal is transformed by the inverse of the transposed matrix, not by the matrix
@@ -1682,13 +1845,24 @@ static __attribute__((noinline)) void       jo_3d_prepare_light(jo_3d_light_cont
                 context->columns[j][i] = (jo_fixed)c[i][j];
         return;
     }
-    scale = jo_fixed_sqrt((jo_fixed)s0);
-    if (scale == 0)
+    e = s[0] - JO_FIXED_1;
+    if (jo_3d_is_within((unsigned int)e, JO_3D_NEAR_UNIT_SCALE))
     {
-        context->uniform_scale = false;
-        return;
+        // (a scale near 1, a rotation: the root of s0 and its inverse as jo_fixed_sqrt() and jo_fixed_div() give them,
+        // without them: the root is 1 + ceil(e / 2) - 1 if e != 0, its inverse 2 - the root; exact for e in [-509, 514])
+        scale = JO_FIXED_1 + ((e + 1) >> 1) - (e != 0);
+        context->inverse_scale = JO_MULT_BY_2(JO_FIXED_1) - scale;
     }
-    context->inverse_scale = jo_fixed_div(JO_FIXED_1, scale);
+    else
+    {
+        scale = jo_fixed_sqrt(s[0]);
+        if (scale == 0)
+        {
+            context->uniform_scale = false;
+            return;
+        }
+        context->inverse_scale = jo_fixed_div(JO_FIXED_1, scale);
+    }
     context->light.x = jo_fixed_dot(m[0], (const jo_fixed *)context->direction);
     context->light.y = jo_fixed_dot(m[1], (const jo_fixed *)context->direction);
     context->light.z = jo_fixed_dot(m[2], (const jo_fixed *)context->direction);
@@ -1733,22 +1907,10 @@ static __attribute__((noinline)) jo_fixed   jo_3d_light_intensity_generic(jo_3d_
  */
 static  __jo_force_inline bool              jo_3d_is_unit_normal(const jo_pos3D_fixed * const normal)
 {
-    const jo_fixed                          *a;
-    const jo_fixed                          *b;
     unsigned int                            high;
     unsigned int                            low;
 
-    a = (const jo_fixed *)normal;
-    b = a;
-    __asm__ ("clrmac\n\t"
-             "mac.l @%2+, @%3+\n\t"
-             "mac.l @%2+, @%3+\n\t"
-             "mac.l @%2+, @%3+\n\t"
-             "sts mach, %0\n\t"
-             "sts macl, %1"
-             : "=r" (high), "=r" (low), "+r" (a), "+r" (b)
-             :
-             : "mach", "macl", "memory");
+    jo_3d_mac_dot((const jo_fixed *)normal, (const jo_fixed *)normal, &high, &low);
     low += 0x01000000u;
     high += low < 0x01000000u;
     return (high == 1 && low <= 0x0201FFFFu);
@@ -2199,29 +2361,7 @@ __asm__(
 "    or r0, r7\n"
 "    mov.l r7, @(4, r13)\n"
 "    .endm\n"
-"    .macro TRANSFORM_LOOP name, rotate\n"
-"    .text\n"
-"    .align 2\n"
-"    .global \\name\n"
-"\\name:\n"
-"    mov.l r8, @-r15\n"
-"    mov.l r9, @-r15\n"
-"    mov.l r10, @-r15\n"
-"    mov.l r11, @-r15\n"
-"    mov.l r12, @-r15\n"
-"    mov.l r13, @-r15\n"
-"    mov.l r14, @-r15\n"
-"    sts.l pr, @-r15\n"
-"    add #-16, r15\n"                    /* scratch vertex and view position */
-"    mov r4, r10\n"
-"    mov r5, r8\n"
-"    mov r6, r9\n"
-"    mov r7, r14\n"
-"    mov #0, r11\n"
-"    mov #0, r12\n"
-"    mov #0, r7\n"
-"    mov r15, r13\n"
-"5:\n"
+"    .macro MAKE_VERTEX rotate\n"
 "    .if \\rotate\n"
      /* x, y, z = columns . vertex (bits 47 to 16 of the 64 bits sums) */
 "    clrmac\n"
@@ -2260,11 +2400,46 @@ __asm__(
 "    add r0, r2\n"
 "    mov.l @(8, r14), r0\n"
 "    add r0, r3\n"
+"    .endm\n"
+"    .macro TRANSFORM_LOOP name, rotate\n"
+"    .text\n"
+"    .align 2\n"
+"    .global \\name\n"
+"\\name:\n"
+"    mov.l r8, @-r15\n"
+"    mov.l r9, @-r15\n"
+"    mov.l r10, @-r15\n"
+"    mov.l r11, @-r15\n"
+"    mov.l r12, @-r15\n"
+"    mov.l r13, @-r15\n"
+"    mov.l r14, @-r15\n"
+"    sts.l pr, @-r15\n"
+"    add #-16, r15\n"                    /* scratch vertex and view position */
+"    .if \\rotate\n"
+"    mov r4, r10\n"
+"    .else\n"
+"    mov #0, r10\n"                     /* no previous projected depth */
+"    .endif\n"
+"    mov r5, r8\n"
+"    mov r6, r9\n"
+"    mov r7, r14\n"
+     /* There is no pending projection before the first vertex. */
+"    MAKE_VERTEX \\rotate\n"
+"    bra 17f\n"
+"    mov #0, r7\n"
+"5:\n"
+"    MAKE_VERTEX \\rotate\n"
 "    FINISH\n"
+"17:\n"
      /* behind the near plane: the slow path */
 "    mov.l @(12, r14), r0\n"
 "    cmp/ge r3, r0\n"
 "    bt 8f\n"
+"    .if \\rotate == 0\n"
+"    cmp/eq r3, r10\n"                  /* the quotient is still valid at the same depth */
+"    bt 14f\n"
+"    mov r3, r10\n"
+"    .endif\n"
      /* k = pd / z in the background: the vertex is pending */
 "    mov.l 7f, r6\n"
 "    mov.l r3, @(0, r6)\n"               /* DVSR */
@@ -2272,6 +2447,7 @@ __asm__(
 "    mov.l r0, @(16, r6)\n"              /* DVDNTH */
 "    mov.l @(20, r14), r0\n"
 "    mov.l r0, @(20, r6)\n"              /* DVDNTL: starts the division */
+"14:\n"
 "    mov r1, r11\n"
 "    mov r2, r12\n"
 "    mov r3, r7\n"
@@ -2303,6 +2479,9 @@ __asm__(
 "    jsr @r0\n"
 "    mov.l r3, @-r15\n"
 "    add #4, r15\n"
+"    .if \\rotate == 0\n"
+"    mov #0, r10\n"                     /* a slow vertex breaks the run of projected depths */
+"    .endif\n"
      /* (the scratch vertex is finished with the view space x and y of the vertex before: if it was very far outside, its
         view space position was written at the scratch vertex + view_delta, under the stack (the blocks of jo_malloc()
         there were broken). 0, 0: the center of the screen, never very far) */
@@ -2318,11 +2497,11 @@ __asm__(
 "    TRANSFORM_LOOP ___jo_3d_project_loop, 0\n"
 );
 
-/** @brief Project vertices rotated by the DSP (assembly, see __jo_3d_transform_loop(): the same loop without the rotation)
+/** @brief Project vertices with no remaining rotation (same loop as __jo_3d_transform_loop(), without the dot products)
  *  @param unused (the columns of __jo_3d_transform_loop())
- *  @param in Vertices rotated by the DSP (x, y, z, without the translation)
+ *  @param in Vertices ready for translation (x, y, z)
  *  @param out Vertices (output)
- *  @param k Parameters (k->end: end of the rotated vertices, at least one vertex)
+ *  @param k Parameters (k->end: end of the input vertices, at least one vertex)
  */
 extern void                                 __jo_3d_project_loop(const jo_fixed *unused, const jo_fixed *in, jo_3d_vertex *out,
                                                                  const jo_3d_transform_params * const k);
@@ -2420,6 +2599,13 @@ static __attribute__((noinline)) void      jo_3d_transform_vertices(jo_3d_cpu_co
     if (__jo_3d_dsp_cpu == (ctx->slave ? 1 : 0) && count >= JO_3D_DSP_MIN_VERTICES && jo_3d_dsp_can_read(in))
     {
         jo_3d_transform_vertices_dsp(ctx, in, count, &k);
+        return;
+    }
+    // A pure translation can use the projection loop directly.
+    if (m[0][0] == JO_FIXED_1 && m[1][1] == JO_FIXED_1 && m[2][2] == JO_FIXED_1 &&
+        (m[0][1] | m[0][2] | m[1][0] | m[1][2] | m[2][0] | m[2][1]) == 0)
+    {
+        __jo_3d_project_loop(JO_NULL, (const jo_fixed *)in, ctx->vertices, &k);
         return;
     }
     // Columns of the matrix are contiguous for jo_fixed_dot() (multiply and accumulate unit)
@@ -3006,7 +3192,8 @@ static  __jo_force_inline int               jo_3d_fog_factor(const jo_3d_fog * c
     q = (unsigned int)(((unsigned long long)(unsigned int)(z - fog->start) * fog->scale) >> 32);
     i = (int)(q >> JO_3D_FOG_FRACTION_BITS);
     f = fog->curve[i];
-    return (f + (((fog->curve[i + 1] - f) * (int)(q & JO_3D_FOG_FRACTION_MASK)) >> JO_3D_FOG_FRACTION_BITS));
+    // (jo_shift_right8(): the same shift without a routine of the library, the difference can be negative)
+    return (f + jo_shift_right8((fog->curve[i + 1] - f) * (int)(q & JO_3D_FOG_FRACTION_MASK)));
 }
 
 /** @brief Mean color of the pixels of a 16 colors texture that are not transparent (the color 0)
@@ -3016,22 +3203,26 @@ static  __jo_force_inline int               jo_3d_fog_factor(const jo_3d_fog * c
  */
 static unsigned short                       jo_3d_lut_mean_color(const int sprite_id, const unsigned int lut)
 {
-    const volatile unsigned char            *source;
+    const volatile unsigned int             *source;
     const volatile unsigned short           *colors;
     unsigned int                            count[JO_3D_FOG_LUT_COLORS];
     unsigned int                            sum[JO_3D_FOG_COMPONENTS];
     unsigned int                            n;
     unsigned int                            color;
-    int                                     bytes;
+    unsigned int                            word;
+    int                                     words;
     int                                     i;
+    int                                     k;
 
     jo_memset(count, 0, sizeof(count));
-    source = (const volatile unsigned char *)(JO_VDP1_VRAM + JO_MULT_BY_8(__jo_sprite_def[sprite_id].adr));
-    bytes = JO_DIV_BY_2(__jo_sprite_def[sprite_id].width * __jo_sprite_def[sprite_id].height);
-    for (JO_ZERO(i); i < bytes; ++i)
+    // (by 32 bits: the VRAM is slow; the width of a 16 colors texture is a multiple of 8, its pixels a multiple of 4 bytes)
+    source = (const volatile unsigned int *)(JO_VDP1_VRAM + JO_MULT_BY_8(__jo_sprite_def[sprite_id].adr));
+    words = __jo_sprite_def[sprite_id].width * __jo_sprite_def[sprite_id].height / JO_3D_FOG_PIXELS_PER_WORD;
+    for (JO_ZERO(i); i < words; ++i)
     {
-        ++count[source[i] >> JO_3D_FOG_PIXEL_BITS];
-        ++count[source[i] & JO_3D_FOG_PIXEL_MASK];
+        word = source[i];
+        for (JO_ZERO(k); k < JO_3D_FOG_PIXELS_PER_WORD; ++k, word >>= JO_3D_FOG_PIXEL_BITS)
+            ++count[word & JO_3D_FOG_PIXEL_MASK];
     }
     colors = (const volatile unsigned short *)(JO_VDP1_VRAM + JO_MULT_BY_8(lut));
     JO_ZERO(sum[0]);
@@ -3131,6 +3322,7 @@ static __attribute__((noinline)) void       jo_3d_apply_fog(jo_3d_cpu_context * 
     unsigned int                            ctrl;
     unsigned int                            pmod;
     unsigned int                            color;
+    unsigned int                            surface;
     unsigned int                            grda;
     unsigned int                            mode;
     unsigned int                            light_table;
@@ -3201,11 +3393,11 @@ static __attribute__((noinline)) void       jo_3d_apply_fog(jo_3d_cpu_context * 
         base[2] = base[0];
         base[3] = base[0];
     }
-    if (textured)
-        color = jo_3d_fog_texture_color(a);
-    material[0] = JO_COLOR_SATURN_GET_R(color);
-    material[1] = JO_COLOR_SATURN_GET_G(color);
-    material[2] = JO_COLOR_SATURN_GET_B(color);
+    // (a texture: its mean color; the color of the command stays, the color table of a 16 colors texture)
+    surface = textured ? jo_3d_fog_texture_color(a) : color;
+    material[0] = JO_COLOR_SATURN_GET_R(surface);
+    material[1] = JO_COLOR_SATURN_GET_G(surface);
+    material[2] = JO_COLOR_SATURN_GET_B(surface);
     JO_ZERO(mean[0]);
     JO_ZERO(mean[1]);
     JO_ZERO(mean[2]);
@@ -3216,7 +3408,7 @@ static __attribute__((noinline)) void       jo_3d_apply_fog(jo_3d_cpu_context * 
         lit[2] = jo_3d_fog_clamp(material[2] + JO_COLOR_SATURN_GET_B(base[i]) - JO_3D_LIGHT_NEUTRAL_LEVEL);
         for (JO_ZERO(c); c < JO_3D_FOG_COMPONENTS; ++c)
         {
-            target[i][c] = lit[c] + (((fog_color[c] - lit[c]) * f[i] + JO_DIV_BY_2(JO_3D_FOG_OPAQUE)) >> JO_3D_FOG_FRACTION_BITS);
+            target[i][c] = lit[c] + jo_shift_right8((fog_color[c] - lit[c]) * f[i] + JO_DIV_BY_2(JO_3D_FOG_OPAQUE));
             mean[c] += target[i][c];
         }
     }
@@ -6783,6 +6975,8 @@ _Static_assert(JO_VDP1_COLOR_MODE_MASK == 0x38 && JO_VDP1_COLOR_MODE_RGB == 0x28
                JO_3D_LIGHT_NEUTRAL_LEVEL == 16 && JO_3D_RGB_COMPONENT_MASK == 31, "__jo_3d_polygon_loop: the values of the light");
 _Static_assert(sizeof(jo_3d_polygon) == JO_3D_POLYGON_STRIDE && __builtin_offsetof(jo_3d_polygon, vertices) == JO_3D_POLYGON_INDEX_OFFSET &&
                sizeof(jo_3d_polygon_attribute) == 12, "__jo_3d_polygon_loop: the polygons and their attributes");
+_Static_assert(sizeof(jo_texture_definition) == 8 && __builtin_offsetof(jo_texture_definition, adr) == 4 &&
+               __builtin_offsetof(jo_texture_definition, size) == 6, "__jo_3d_polygon_loop: packed texture address and size");
 
 /** @brief Check if a polygon (its 4 vertices projected) is outside of the rectangle of a window
  *  @param v The 4 vertices
@@ -7558,11 +7752,21 @@ __asm__(
 "    mov r0, \\acc\n"
 "31:\n"
 "    .endm\n"
-"    .macro JO3DMIPEDGE p, q, acc\n"
+"    .macro JO3DMIPEDGE p, q, acc, first=0\n"
+"    .if \\first\n"
+"    mov \\q, \\acc\n"
+"    sub \\p, \\acc\n"
+"    exts.w \\acc, \\acc\n"
+"    cmp/pz \\acc\n"
+"    bt 32f\n"
+"    neg \\acc, \\acc\n"
+"32:\n"
+"    .else\n"
 "    mov \\q, r0\n"
 "    sub \\p, r0\n"
 "    exts.w r0, r0\n"
 "    JO3DMIPABSMAX \\acc\n"
+"    .endif\n"
 "    swap.w \\q, r0\n"
 "    swap.w \\p, r3\n"
 "    sub r3, r0\n"
@@ -7660,8 +7864,7 @@ __asm__(
      /* --- a polygon: r8 its vertex indexes (in the polygon, or apart: see jo_3d_set_polygon_indexes()), r9 attribute. The
         4 vertices (r4 to r7): indexes checked, 8 bytes each. The indexes are read 2 by 2 (aligned on 4 bytes, the first index
         in the high half) */
-"5:  mov.l @r8, r4\n"
-"    mov.l @(4, r8), r6\n"
+"5:  mov.l @(4, r8), r6\n"
 "    mov.l @(8, r14), r0\n"
 "    extu.w r4, r5\n"
 "    shlr16 r4\n"
@@ -7839,7 +8042,7 @@ __asm__(
 "    bt/s 10f\n"
 "    mov #1, r0\n"
 "    bra 5b\n"
-"    nop\n"
+"    mov.l @r8, r4\n"                  /* first index pair, only after the end check */
      /* --- back face of a dual plane polygon: drawn mirrored, the vertices 0 and 1, 2 and 3 swapped (as jo_3d_emit_polygon()
         does: the same command). Half transparent: slow path (a big one mostly out of the screen is drawn in parts, see
         jo_3d_subdivision_level()). The dual plane back faces were the first cause of the slow path */
@@ -7926,15 +8129,15 @@ __asm__(
 "52:\n"
 "2:  mov r12, r0\n"
 "    and #3, r0\n"
+"    cmp/eq #3, r0\n"
+"    bt 1f\n"                          /* the default sort: center */
 "    cmp/eq #0, r0\n"
 "    bt 8b\n"
 "    cmp/eq #1, r0\n"
-"    bf 1f\n"
+"    bf 2f\n"
 "    bra 4f\n"
 "    mov.l @r15, r1\n"                  /* minimum */
-"1:  cmp/eq #2, r0\n"
-"    bf 1f\n"
-"    mov.l @(4, r4), r1\n"              /* maximum */
+"2:  mov.l @(4, r4), r1\n"              /* maximum */
 "    mov.l @(4, r5), r0\n"
 "    cmp/gt r1, r0\n"
 "    bf 2f\n"
@@ -7993,12 +8196,10 @@ __asm__(
 "    add r13, r13\n"
 "    add r13, r11\n"
 "    mov.w r0, @r11\n"                  /* keys[used] */
-"    mov.l @(12, r14), r13\n"
-"    mov r3, r11\n"
-"    shll2 r11\n"
-"    shll2 r11\n"
-"    shll r11\n"
-"    add r11, r13\n"                    /* the command */
+"    shll2 r13\n"
+"    shll2 r13\n"
+"    mov.l @(12, r14), r11\n"
+"    add r11, r13\n"                    /* commands + used * 32 */
 "    add #1, r3\n"
 "    mov.l r3, @r2\n"
 "    mov.l @(36, r14), r2\n"
@@ -8039,7 +8240,7 @@ __asm__(
 "    tst #4, r0\n"
 "    bf 33f\n"                        /* (7: out of reach of a conditional branch) */
 "    bra 7f\n"
-"    nop\n"
+"    mov.w @(4, r9), r0\n"
      /* texture: distorted sprite with the flips, the end codes disabled by a horizontal flip, the smaller copy for the size */
 "33: mov.l @(12, r15), r0\n"             /* (the high speed shrink of all the textures, see jo_3d_set_high_speed_shrink()) */
 "    mov.l 29f, r2\n"
@@ -8079,11 +8280,9 @@ __asm__(
 "    mov.l @r5, r5\n"
 "    mov.l @r6, r6\n"
 "    mov.l @r7, r7\n"
-"    mov #0, r11\n"
-"    mov #0, r12\n"
-"    JO3DMIPEDGE r4, r5, r11\n"
+"    JO3DMIPEDGE r4, r5, r11, 1\n"
 "    JO3DMIPEDGE r7, r6, r11\n"
-"    JO3DMIPEDGE r4, r7, r12\n"
+"    JO3DMIPEDGE r4, r7, r12, 1\n"
 "    JO3DMIPEDGE r5, r6, r12\n"
      /* __jo_3d_mipmaps[sprite]: a pointer per texture to its copies (levels 0, first 2, width 4, height 8, area 12) */
 "    mov r1, r0\n"
@@ -8121,24 +8320,17 @@ __asm__(
 "    bt 2f\n"
 "    add #1, r1\n"                     /* the quarter size */
 "2:  mov.l 25f, r2\n"                   /* texture address and size */
-"    mov r1, r3\n"
-"    shll2 r3\n"
-"    add r3, r3\n"
-"    add r2, r3\n"
-"    mov.w @(4, r3), r0\n"
-"    shll16 r0\n"
-"    mov r0, r2\n"
-"    mov.w @(6, r3), r0\n"
-"    extu.w r0, r0\n"
-"    or r0, r2\n"
+"    shll2 r1\n"
+"    shll r1\n"
+"    add r1, r2\n"
+"    mov.l @(4, r2), r2\n"
 "    bra 1f\n"
 "    mov.l r2, @(8, r13)\n"
      /* polygon: no texture. Without a gouraud table (the table of the polygon: the colors in the order of its vertices), its
         vertices are rotated by one when the VDP1 draws it with fewer lines, as jo_3d_polygon_rotation_is_faster(): the lines
         max(DA, BC) + 1 (r12) and max(AB, CD) + 1 of the rotated polygon (r11), the costs x 6 (78 + AB + CD + 2 x |B + C - A - D|)
         x r12 (r3) and (78 + BC + DA + 2 x |C + D - A - B|) x r11 (r0) */
-"7:  mov.w @(4, r9), r0\n"
-"    tst #4, r0\n"
+"7:  tst #4, r0\n"
 "    bf 34f\n"
 "    bra 40f\n"                       /* (out of line: the literals above stay in reach) */
 "    nop\n"
@@ -8403,14 +8595,10 @@ __asm__(
 "    mov.l @r5, r5\n"
 "    mov.l @r6, r6\n"
 "    mov.l @r7, r7\n"
-"    mov #0, r1\n"
-"    JO3DMIPEDGE r4, r5, r1\n"           /* AB */
-"    mov #0, r11\n"
-"    JO3DMIPEDGE r6, r7, r11\n"          /* CD */
-"    mov #0, r2\n"
-"    JO3DMIPEDGE r5, r6, r2\n"           /* BC */
-"    mov #0, r12\n"
-"    JO3DMIPEDGE r7, r4, r12\n"          /* DA */
+"    JO3DMIPEDGE r4, r5, r1, 1\n"        /* AB */
+"    JO3DMIPEDGE r6, r7, r11, 1\n"       /* CD */
+"    JO3DMIPEDGE r5, r6, r2, 1\n"        /* BC */
+"    JO3DMIPEDGE r7, r4, r12, 1\n"       /* DA */
 "    mov r1, r0\n"
 "    cmp/gt r0, r11\n"
 "    bf 1f\n"
@@ -8694,15 +8882,16 @@ static bool                                 jo_3d_draw_polygons(jo_3d_cpu_contex
         all_polygons.count = (unsigned short)pdata->polygon_count;
         range = &all_polygons;
         last_range = range + 1;
+        polygon_count = all_polygons.count;
     }
     else
     {
         range = ranges;
         last_range = ranges + range_count;
+        JO_ZERO(polygon_count);
+        for (i = 0; range + i < last_range; ++i)
+            polygon_count += range[i].count;
     }
-    JO_ZERO(polygon_count);
-    for (i = 0; range + i < last_range; ++i)
-        polygon_count += range[i].count;
     *ctx->vertice_count += count;
     *ctx->polygon_count += polygon_count;
     indexes = jo_3d_indexes_of(pdata);
@@ -9022,29 +9211,39 @@ static int                                  jo_3d_nearest_lut_color(const jo_col
  *  @param count Pixel count
  *  @return The color (its high bit set), 0: all transparent
  */
+static  __jo_force_inline void              jo_3d_mean_color_add(const unsigned int color, unsigned int * const sum, unsigned int * const n)
+{
+    // (the transparent color and the end code of the VDP1)
+    if (color == JO_COLOR_Transparent || color == JO_VDP1_RGB_END_CODE)
+        return;
+    sum[0] += JO_COLOR_SATURN_GET_R(color);
+    sum[1] += JO_COLOR_SATURN_GET_G(color);
+    sum[2] += JO_COLOR_SATURN_GET_B(color);
+    ++*n;
+}
+
 JO_LOW_WORK_RAM_CODE
 static unsigned short                       jo_3d_mean_color(const jo_color * const pixels, const int count)
 {
     unsigned int                            sum[3];
     unsigned int                            n;
-    unsigned int                            color;
+    unsigned int                            pair;
     int                                     i;
 
     JO_ZERO(sum[0]);
     JO_ZERO(sum[1]);
     JO_ZERO(sum[2]);
     JO_ZERO(n);
-    for (JO_ZERO(i); i < count; ++i)
-    {
-        color = (unsigned int)pixels[i];
-        // (the transparent color and the end code of the VDP1)
-        if (color == JO_COLOR_Transparent || color == JO_VDP1_RGB_END_CODE)
-            continue;
-        sum[0] += color & 0x1F;
-        sum[1] += (color >> 5) & 0x1F;
-        sum[2] += (color >> 10) & 0x1F;
-        ++n;
-    }
+    JO_ZERO(i);
+    if (JO_MOD_POW2((unsigned int)pixels, sizeof(unsigned int)) == 0)
+        for (; i + 1 < count; i += 2)
+        {
+            pair = *(const volatile unsigned int *)(pixels + i);
+            jo_3d_mean_color_add(JO_DIV_BY_65536(pair), sum, &n);
+            jo_3d_mean_color_add((unsigned short)pair, sum, &n);
+        }
+    for (; i < count; ++i)
+        jo_3d_mean_color_add((unsigned int)pixels[i], sum, &n);
     if (n == 0)
         return (0);
     return ((unsigned short)(0x8000 | ((sum[2] / n) << 10) | ((sum[1] / n) << 5) | (sum[0] / n)));
@@ -9434,13 +9633,25 @@ typedef struct
 }                                           jo_3d_fade;
 
 static jo_3d_fade                           __jo_3d_fade = {0, 0};
+static int                                  __jo_3d_fade_levels = JO_3D_FADE_LEVELS;
+
+void                                        jo_3d_set_fade_levels(const int levels)
+{
+    __jo_3d_fade_levels = levels > JO_3D_FADE_LEVELS ? JO_3D_FADE_FINE_LEVELS : JO_3D_FADE_LEVELS;
+    jo_vdp2_set_sprite_fine_blend(levels > JO_3D_FADE_LEVELS);
+}
+
+int                                         jo_3d_get_fade_levels(void)
+{
+    return (__jo_3d_fade_levels);
+}
 
 /** @brief The fade of a range of distances (see jo_3d_set_fade_distances()) */
 static void                                 jo_3d_fade_set(jo_3d_fade * const fade, const jo_fixed start, const jo_fixed end)
 {
     fade->start = start;
     // (JO_3D_FADE_LEVELS levels from start to end: the level of a depth is 1 + its distance after start times this)
-    fade->levels_per_unit = end > start ? jo_fixed_div(jo_int2fixed(JO_3D_FADE_LEVELS), end - start) : 0;
+    fade->levels_per_unit = end > start ? jo_fixed_div(jo_int2fixed(__jo_3d_fade_levels), end - start) : 0;
 }
 
 void                                        jo_3d_set_fade_distances(const jo_fixed start, const jo_fixed end)
@@ -9495,6 +9706,7 @@ static  __jo_force_inline void              jo_3d_fade_attribute(jo_vdp1_sprite_
 {
     int                                     k;
     int                                     level;
+    int                                     max;
 
     if (fade->levels_per_unit == 0 || z <= fade->start || __jo_3d_fade_sprite_count == 0 || __jo_screen.hires)
         return;
@@ -9504,8 +9716,10 @@ static  __jo_force_inline void              jo_3d_fade_attribute(jo_vdp1_sprite_
     if (k >= __jo_3d_fade_sprite_count)
         return;
     level = 1 + jo_fixed2int(jo_fixed_mult(z - fade->start, fade->levels_per_unit));
-    if (level > JO_3D_FADE_LEVELS)
-        level = JO_3D_FADE_LEVELS;
+    // (set by the master CPU: read without the cache of the slave CPU)
+    max = *(volatile int *)JO_CACHE_THROUGH(&__jo_3d_fade_levels);
+    if (level > max)
+        level = max;
     // (a palette pixel: no gouraud, the VDP1 shades the RGB pixels only)
     attr->draw_mode = (unsigned short)((attr->draw_mode & ~(JO_VDP1_COLOR_MODE_MASK | JO_VDP1_COLOR_CALC_GOURAUD)) |
                                        JO_VDP1_COLOR_MODE_16_BANK);
@@ -9520,9 +9734,17 @@ static  __jo_force_inline void              jo_3d_fade_attribute(jo_vdp1_sprite_
 */
 
 /* (the commands of the slave CPU are added to the frame of the master CPU: 40 commands of the frame stay for the master
-** CPU, 960 by default) */
-# define JO_3D_SLAVE_MAX_COMMANDS           (JO_VDP1_MAX_COMMANDS - 40)
+** CPU, 960 by default; 34 bytes each in the high work RAM. The points: 16 bytes each. See jo_engine_makefile) */
+# define JO_3D_SLAVE_ROOM_FOR_MASTER        (40)
+#ifndef JO_3D_SLAVE_MAX_COMMANDS
+# define JO_3D_SLAVE_MAX_COMMANDS           (JO_VDP1_MAX_COMMANDS - JO_3D_SLAVE_ROOM_FOR_MASTER)
+#endif
+#ifndef JO_3D_SLAVE_MAX_VERTICES
 # define JO_3D_SLAVE_MAX_VERTICES           (1024)
+#endif
+_Static_assert(JO_3D_SLAVE_MAX_COMMANDS >= 16 && JO_3D_SLAVE_MAX_COMMANDS <= JO_VDP1_MAX_COMMANDS - JO_3D_SLAVE_ROOM_FOR_MASTER,
+               "JO_3D_SLAVE_MAX_COMMANDS: 16 to JO_VDP1_MAX_COMMANDS - 40");
+_Static_assert(JO_3D_SLAVE_MAX_VERTICES >= 64 && JO_3D_SLAVE_MAX_VERTICES <= 65535, "JO_3D_SLAVE_MAX_VERTICES: 64 to 65535");
 
 static jo_vdp1_command                      __jo_3d_slave_commands[JO_3D_SLAVE_MAX_COMMANDS] __attribute__((aligned(4)));
 static unsigned short                       __jo_3d_slave_keys[JO_3D_SLAVE_MAX_COMMANDS] __attribute__((aligned(4)));
@@ -10042,7 +10264,7 @@ jo_3d_mesh                  *jo_3d_create_mesh_from_vertices_and_normals(const u
 
 /** @brief Index of a vertex of a sphere created by jo_3d_create_sphere()
  *  @param stack Stack index (0: top pole, stacks: bottom pole)
- *  @param slice Slice index
+ *  @param slice Slice index (0 to slices, where slices wraps to 0)
  *  @param slices Slice count
  *  @param stacks Stack count
  *  @return Vertex index
@@ -10053,22 +10275,39 @@ static  __jo_force_inline unsigned short    jo_3d_sphere_vertex_index(const unsi
         return (0);
     if (stack >= stacks)
         return ((stacks - 1) * slices + 1);
-    return (1 + (stack - 1) * slices + (slice % slices));
+    return (1 + (stack - 1) * slices + (slice == slices ? 0 : slice));
 }
 
 /** @brief Direction of a point of a sphere (unit vector, Y goes down)
- *  @param latitude Angle from the top pole (0x8000 = 180 degrees)
+ *  @param latitude_sin Sine of the angle from the top pole
+ *  @param latitude_cos Cosine of the angle from the top pole
  *  @param longitude Angle around the Y axis (0x10000 = 360 degrees)
  *  @param output Unit vector
  */
-static void                 jo_3d_sphere_direction(const jo_angle latitude, const jo_angle longitude, jo_pos3D_fixed *output)
+static void                 jo_3d_sphere_direction(const jo_fixed latitude_sin, const jo_fixed latitude_cos,
+                                                   const jo_angle longitude, jo_pos3D_fixed *output)
 {
     jo_fixed                s;
+    jo_fixed                c;
 
-    s = jo_sin_angle(latitude);
-    output->x = jo_fixed_mult(s, jo_cos_angle(longitude));
-    output->y = -jo_cos_angle(latitude);
-    output->z = jo_fixed_mult(s, jo_sin_angle(longitude));
+    jo_sincos_angle(longitude, &s, &c);
+    output->x = jo_fixed_mult(latitude_sin, c);
+    output->y = -latitude_cos;
+    output->z = jo_fixed_mult(latitude_sin, s);
+}
+
+/** @brief Advance the quotient and remainder of the longitude by one slice. */
+static  __jo_force_inline void jo_3d_sphere_advance_longitude(unsigned int * const angle, unsigned int * const error,
+                                                               const unsigned int step, const unsigned int remainder,
+                                                               const unsigned int slices)
+{
+    *angle += step;
+    *error += remainder;
+    if (*error >= slices)
+    {
+        *error -= slices;
+        ++*angle;
+    }
 }
 
 jo_3d_mesh                  *jo_3d_create_sphere(const int radius, const unsigned int slices, const unsigned int stacks)
@@ -10079,6 +10318,16 @@ jo_3d_mesh                  *jo_3d_create_sphere(const int radius, const unsigne
     unsigned int            stack;
     unsigned int            slice;
     jo_fixed                r;
+    jo_fixed                latitude_sin;
+    jo_fixed                latitude_cos;
+    unsigned int            step;
+    unsigned int            remainder;
+    unsigned int            half_angle;
+    unsigned int            half_error;
+    unsigned int            angle;
+    unsigned int            error;
+    // At most this many slices keep the original normal's unsigned numerator from wrapping.
+    const bool              incremental = slices <= 0x8000;
 
 #ifdef JO_DEBUG
     if (slices < 3 || stacks < 2)
@@ -10092,24 +10341,37 @@ jo_3d_mesh                  *jo_3d_create_sphere(const int radius, const unsigne
     // Vertices are shared: the 2 poles and the (stacks - 1) rings
     if ((mesh = jo_3d_allocate_mesh((stacks - 1) * slices + 2, slices * stacks)) == JO_NULL)
         return (JO_NULL);
+    step = 0x10000u / slices;
+    remainder = 0x10000u - step * slices;
+    // The normals start halfway through the first slice: floor(32768 / slices) == floor(step / 2).
+    half_angle = step >> 1;
+    half_error = 0x8000u - half_angle * slices;
     r = jo_int2fixed(radius);
     for (JO_ZERO(stack); stack <= stacks; ++stack)
     {
+        jo_sincos_angle((jo_angle)((stack * 0x8000) / stacks), &latitude_sin, &latitude_cos);
+        JO_ZERO(angle);
+        JO_ZERO(error);
         for (JO_ZERO(slice); slice < slices; ++slice)
         {
             p = &mesh->data.points[jo_3d_sphere_vertex_index(stack, slice, slices, stacks)];
-            jo_3d_sphere_direction((jo_angle)((stack * 0x8000) / stacks), (jo_angle)((slice * 0x10000) / slices), p);
+            jo_3d_sphere_direction(latitude_sin, latitude_cos, (jo_angle)(incremental ? angle : (slice * 0x10000) / slices), p);
             p->x = jo_fixed_mult(p->x, r);
             p->y = jo_fixed_mult(p->y, r);
             p->z = jo_fixed_mult(p->z, r);
             // Only one vertex for each pole
             if (stack == 0 || stack == stacks)
                 break;
+            if (incremental)
+                jo_3d_sphere_advance_longitude(&angle, &error, step, remainder, slices);
         }
     }
     polygon = mesh->data.polygons;
     for (JO_ZERO(stack); stack < stacks; ++stack)
     {
+        jo_sincos_angle((jo_angle)(((2 * stack + 1) * 0x8000) / (2 * stacks)), &latitude_sin, &latitude_cos);
+        angle = half_angle;
+        error = half_error;
         for (JO_ZERO(slice); slice < slices; ++slice, ++polygon)
         {
             // Clockwise seen from the outside (the quads near the poles are triangles)
@@ -10118,7 +10380,10 @@ jo_3d_mesh                  *jo_3d_create_sphere(const int radius, const unsigne
             polygon->vertices[2] = jo_3d_sphere_vertex_index(stack + 1, slice + 1, slices, stacks);
             polygon->vertices[3] = jo_3d_sphere_vertex_index(stack + 1, slice, slices, stacks);
             // Normal at the center of the quad
-            jo_3d_sphere_direction((jo_angle)(((2 * stack + 1) * 0x8000) / (2 * stacks)), (jo_angle)(((2 * slice + 1) * 0x10000) / (2 * slices)), &polygon->normal);
+            jo_3d_sphere_direction(latitude_sin, latitude_cos,
+                                   (jo_angle)(incremental ? angle : ((2 * slice + 1) * 0x10000) / (2 * slices)), &polygon->normal);
+            if (incremental)
+                jo_3d_sphere_advance_longitude(&angle, &error, step, remainder, slices);
         }
     }
     // Closed shape: the back faces are never visible
@@ -10278,6 +10543,19 @@ void                                        jo_3d_free_outline(jo_3d_outline * c
     jo_free(outline);
 }
 
+/** @brief A position packed as in a VDP1 command (x in the high half) moved by one pixel */
+# define JO_3D_OUTLINE_STEP_X               (0x10000)
+# define JO_3D_OUTLINE_STEP_Y               (1)
+# define JO_3D_OUTLINE_Y_MASK               (0xFFFF)
+
+/** @brief A packed position moved by a step (y moved alone: no carry into x when it wraps) */
+static  __jo_force_inline unsigned int      jo_3d_outline_moved(const int xy, const int step)
+{
+    if (step == JO_3D_OUTLINE_STEP_Y)
+        return (((unsigned int)xy & ~JO_3D_OUTLINE_Y_MASK) | ((unsigned int)(xy + step) & JO_3D_OUTLINE_Y_MASK));
+    return ((unsigned int)(xy + step));
+}
+
 /** @brief Write the command of an edge of the outline: a line (step 0), or a polygon one pixel wide (a, b, b + step,
  *  a + step: the VDP1 draws its 2 long sides, a line 2 pixels thick in one command)
  *  @return false if the command table is full
@@ -10298,15 +10576,11 @@ static  __jo_force_inline bool              jo_3d_outline_command(jo_vdp1_comman
     JO_ZERO(words[2]);
     words[3] = (unsigned int)a;
     words[4] = (unsigned int)b;
-    words[5] = (unsigned int)(b + step);
-    words[6] = (unsigned int)(a + step);
+    words[5] = jo_3d_outline_moved(b, step);
+    words[6] = jo_3d_outline_moved(a, step);
     JO_ZERO(words[7]);
     return (true);
 }
-
-/** @brief A position packed as in a VDP1 command (x in the high half) moved by one pixel */
-# define JO_3D_OUTLINE_STEP_X               (0x10000)
-# define JO_3D_OUTLINE_STEP_Y               (1)
 
 /** @brief Check if polygon data has the polygons of an outline: the same ones, or a copy with the same vertices (the
  *  polygon data of a vertex animation, see jo_3d_model_draw_morph(): its own normals)
@@ -11044,21 +11318,19 @@ bool                jo_3d_create_sprite_quad(const int sprite_id)
     return (true);
 }
 
-int                                         jo_3d_mesh_get_bounding_sphere(const jo_3d_mesh * const mesh, jo_pos3D_fixed * const center)
+/** @brief The bounds of the points of a mesh (whole units)
+ *  @param lo x, y, z min (output)
+ *  @param hi x, y, z max (output)
+ *  @return false if the mesh has no point
+ */
+static bool                                 jo_3d_mesh_get_whole_bounds(const jo_3d_mesh * const mesh, int * const lo, int * const hi)
 {
-    int                                     lo[3];
-    int                                     hi[3];
     const jo_fixed                          *v;
     unsigned int                            j;
     int                                     k;
 
     if (mesh->data.point_count == 0)
-    {
-        center->x = 0;
-        center->y = 0;
-        center->z = 0;
-        return (0);
-    }
+        return (false);
     for (k = 0; k < 3; ++k)
     {
         lo[k] = 0x7fffffff;
@@ -11073,6 +11345,21 @@ int                                         jo_3d_mesh_get_bounding_sphere(const
             hi[k] = JO_MAX(hi[k], jo_fixed2int(v[k]));
         }
     }
+    return (true);
+}
+
+int                                         jo_3d_mesh_get_bounding_sphere(const jo_3d_mesh * const mesh, jo_pos3D_fixed * const center)
+{
+    int                                     lo[3];
+    int                                     hi[3];
+
+    if (!jo_3d_mesh_get_whole_bounds(mesh, lo, hi))
+    {
+        center->x = 0;
+        center->y = 0;
+        center->z = 0;
+        return (0);
+    }
     center->x = jo_int2fixed((lo[0] + hi[0]) / 2);
     center->y = jo_int2fixed((lo[1] + hi[1]) / 2);
     center->z = jo_int2fixed((lo[2] + hi[2]) / 2);
@@ -11080,6 +11367,34 @@ int                                         jo_3d_mesh_get_bounding_sphere(const
     // (unsigned: the sum of the 3 squares goes over 2^31)
     return (jo_sqrt((unsigned int)JO_SQUARE((hi[0] - lo[0] + 1) / 2) + (unsigned int)JO_SQUARE((hi[1] - lo[1] + 1) / 2) +
                     (unsigned int)JO_SQUARE((hi[2] - lo[2] + 1) / 2)) + 2);
+}
+
+void                                        jo_3d_mesh_get_bounding_box(const jo_3d_mesh * const mesh, jo_pos3D_fixed * const center,
+                                                                        jo_pos3D_fixed * const half_size)
+{
+    int                                     lo[3];
+    int                                     hi[3];
+    jo_fixed                                *c;
+    jo_fixed                                *h;
+    int                                     k;
+
+    c = (jo_fixed *)center;
+    h = (jo_fixed *)half_size;
+    if (!jo_3d_mesh_get_whole_bounds(mesh, lo, hi))
+    {
+        for (k = 0; k < 3; ++k)
+        {
+            c[k] = 0;
+            h[k] = 0;
+        }
+        return;
+    }
+    // (the points are rounded down to whole units: one more on each side)
+    for (k = 0; k < 3; ++k)
+    {
+        c[k] = (jo_int2fixed(lo[k]) >> 1) + (jo_int2fixed(hi[k]) >> 1);
+        h[k] = (jo_fixed)JO_MIN((unsigned int)(hi[k] - lo[k]) * JO_FIXED_1_DIV_2 + JO_FIXED_1, (unsigned int)JO_FIXED_MAX);
+    }
 }
 
 /** @brief The box of a ray segment (whole units, a margin of 1)
@@ -11529,6 +11844,29 @@ static bool                                 jo_3d_is_sphere_out_of_view_rect(con
     return (false);
 }
 
+/** @brief Smallest size on the screen of the objects tested (see jo_3d_set_min_screen_size()), 0: none */
+static jo_fixed                             __jo_3d_min_screen_size = JO_FIXED_1;
+
+void                                        jo_3d_set_min_screen_size(const jo_fixed pixels)
+{
+    __jo_3d_min_screen_size = pixels > 0 ? pixels : 0;
+}
+
+/** @brief Check if an object is smaller on the screen than jo_3d_set_min_screen_size(), without division: its size on the
+ *  screen is at most 2 x half x (pd + the longest half side of the view) / its nearest depth (an object near the side of the
+ *  view is seen bigger); 3 for 2: the margin of its own depth (its nearest point is nearer than its center)
+ *  @param half Half size of the object (view space)
+ *  @param nearest Depth of its nearest point (above 0)
+ *  @param scale Projection distance + the longest half side of the view (Q16.16 pixels)
+ */
+static  __jo_force_inline bool              jo_3d_is_too_small(const unsigned int half, const unsigned int nearest, const unsigned int scale)
+{
+    const unsigned long long                size = (unsigned long long)half * scale;
+
+    // (unsigned: signed, GCC 8 multiplied the sign of a value chosen by a test too, 3 products for one)
+    return (JO_MULT_BY_2(size) + size < (unsigned long long)nearest * (unsigned int)__jo_3d_min_screen_size);
+}
+
 /** @brief Check if a sphere can be seen (see jo_3d_is_sphere_visible())
  *  @param r The rectangle of jo_3d_set_view_rect() (of the master CPU, or its copy for the slave CPU)
  *  @param pd Projection distance (of the CPU that draws)
@@ -11557,7 +11895,9 @@ static bool                                 jo_3d_is_sphere_visible_in(const jo_
     // The rectangle where the objects can be seen (the door of the building of the camera)
     if (r->enabled && jo_3d_is_sphere_out_of_view_rect(r, center, radius))
         return (false);
-    return (true);
+    // (last: only the spheres on the screen pay for it)
+    return (__jo_3d_min_screen_size <= 0 || center->z <= radius ||
+            !jo_3d_is_too_small(radius, center->z - radius, pd + JO_MULT_BY_65536(JO_MAX(__jo_screen.width_2, __jo_screen.height_2))));
 }
 
 bool                                        jo_3d_is_sphere_visible(const jo_pos3D_fixed * const center, const jo_fixed radius, const jo_fixed max_distance)
@@ -11585,9 +11925,32 @@ bool                                        jo_3d_slave_is_sphere_visible(const 
 #endif
 }
 
+/** @brief The largest values of the matrix and projection distance of jo_3d_is_bounding_box_seen(): its coefficients fit in 32
+ *  bits (a scale of 16, a projection distance of 1024 pixels; beyond: always seen)
+ */
+# define JO_3D_BOX_MAX_MATRIX_VALUE          (1U << 20)
+# define JO_3D_BOX_MAX_PROJECTION_DISTANCE   (1 << 26)
+/** @brief The sums of the side tests of a box divided by 2^shift (4 of them: no overflow), the rounding down they lost (2 x
+ *  4 x 1), the largest sum for jo_3d_is_box_too_small() (beyond: no overflow of its products, the box is not small) */
+# define JO_3D_BOX_SPREAD_SHIFT              (2)
+# define JO_3D_BOX_SPREAD_ROUNDING           (8)
+# define JO_3D_BOX_SPREAD_MAX                (1ULL << 60)
+
 /** @brief Tolerance of the orthogonality of the rows of a matrix (see jo_3d_matrix_stretch()): the dot products of 2 rows
  *  under 1/2^shift of the longest one squared */
 # define JO_3D_STRETCH_ORTHOGONAL_SHIFT     (6)
+
+/** @brief Dot product of two rows in Q16.16, with a 64-bit result. The sum of squares is unsigned. */
+static __jo_force_inline long long          jo_3d_matrix_dot_wide(const jo_fixed * const a, const jo_fixed * const b, const bool unsigned_sum)
+{
+    unsigned int                            high;
+    unsigned int                            low;
+
+    jo_3d_mac_dot(a, b, &high, &low);
+    if (unsigned_sum)
+        return ((long long)(((unsigned long long)high << 16) | (low >> 16)));
+    return ((long long)(int)high * 65536 + (low >> 16));
+}
 
 /** @brief Largest stretch of the 3 x 3 part of a matrix: a sphere of radius r around a point holds the transformed points
  *  of its sphere of radius r x stretch
@@ -11608,13 +11971,13 @@ static jo_fixed                             jo_3d_matrix_stretch(jo_fixed (* con
     long long                               d02;
     long long                               d12;
 
-    s0 = jo_3d_squared_length((const jo_pos3D_fixed *)m[0]);
-    s1 = jo_3d_squared_length((const jo_pos3D_fixed *)m[1]);
-    s2 = jo_3d_squared_length((const jo_pos3D_fixed *)m[2]);
+    s0 = jo_3d_matrix_dot_wide(m[0], m[0], true);
+    s1 = jo_3d_matrix_dot_wide(m[1], m[1], true);
+    s2 = jo_3d_matrix_dot_wide(m[2], m[2], true);
     biggest = JO_MAX(s0, JO_MAX(s1, s2));
-    d01 = ((long long)m[0][0] * m[1][0] + (long long)m[0][1] * m[1][1] + (long long)m[0][2] * m[1][2]) >> 16;
-    d02 = ((long long)m[0][0] * m[2][0] + (long long)m[0][1] * m[2][1] + (long long)m[0][2] * m[2][2]) >> 16;
-    d12 = ((long long)m[1][0] * m[2][0] + (long long)m[1][1] * m[2][1] + (long long)m[1][2] * m[2][2]) >> 16;
+    d01 = jo_3d_matrix_dot_wide(m[0], m[1], false);
+    d02 = jo_3d_matrix_dot_wide(m[0], m[2], false);
+    d12 = jo_3d_matrix_dot_wide(m[1], m[2], false);
     // (biggest >= 0: a logical shift, not a routine of libgcc)
     tolerance = (long long)((unsigned long long)biggest >> JO_3D_STRETCH_ORTHOGONAL_SHIFT);
     if (JO_ABS(d01) <= tolerance && JO_ABS(d02) <= tolerance && JO_ABS(d12) <= tolerance)
@@ -11663,10 +12026,14 @@ static bool                                 jo_3d_is_bounding_sphere_seen_in(con
     int                                     cy;
     int                                     right;
     int                                     bottom;
+    int                                     half_x;
+    int                                     half_y;
 
     if (radius <= 0 || (stretch = jo_3d_matrix_stretch(ctx->matrix)) <= 0)
         return (true);
     r = (jo_fixed)JO_MIN((long long)JO_DIV_BY_65536((unsigned long long)((long long)radius * stretch)) + 1, (long long)JO_FIXED_MAX);
+    // (a plain 32 bits value for GCC 8: taken from a 64 bits value, its products were 3 multiplications, not one)
+    __asm__ ("" : "+r" (r));
     jo_3d_transform_point_by((const jo_fixed (*)[3])ctx->matrix, center, &v);
     // Behind the near plane (the polygons all behind are not drawn) or beyond the depth limit of the window
     w = &__jo_vdp1_windows[window];
@@ -11678,8 +12045,14 @@ static bool                                 jo_3d_is_bounding_sphere_seen_in(con
     bottom = w->screen ? w->bottom - w->top : __jo_vdp1_system_clip_bottom;
     cx = JO_3D_WINDOW_CX(w);
     cy = JO_3D_WINDOW_CY(w);
-    return (!jo_3d_is_sphere_beyond_sides(v.x, v.z, r, JO_MAX(cx, right - cx), *ctx->projection_distance) &&
-            !jo_3d_is_sphere_beyond_sides(v.y, v.z, r, JO_MAX(cy, bottom - cy), *ctx->projection_distance));
+    half_x = JO_MAX(cx, right - cx);
+    half_y = JO_MAX(cy, bottom - cy);
+    if (jo_3d_is_sphere_beyond_sides(v.x, v.z, r, half_x, *ctx->projection_distance) ||
+        jo_3d_is_sphere_beyond_sides(v.y, v.z, r, half_y, *ctx->projection_distance))
+        return (false);
+    // (last: only the spheres on the screen pay for it)
+    return (__jo_3d_min_screen_size <= 0 || v.z <= r ||
+            !jo_3d_is_too_small(r, v.z - r, *ctx->projection_distance + JO_MULT_BY_65536(JO_MAX(half_x, half_y))));
 }
 
 bool                                        jo_3d_is_bounding_sphere_seen(const jo_pos3D_fixed * const center, const jo_fixed radius)
@@ -11695,6 +12068,151 @@ bool                                        jo_3d_slave_is_bounding_sphere_seen(
 #else
     // (no slave CPU: the master CPU runs its jobs)
     return (jo_3d_is_bounding_sphere_seen(center, radius));
+#endif
+}
+
+/** @brief Absolute value as an unsigned value (no branch: (unsigned long long) of it stays a dmulu.l)
+ *  @param x Value
+ */
+static  __jo_force_inline unsigned int      jo_3d_unsigned_abs(const int x)
+{
+    const unsigned int                      sign = (unsigned int)(x >> 31);
+
+    return (((unsigned int)x ^ sign) - sign);
+}
+
+/** @brief Check if an oriented box is wholly outside of a side plane ±a x pd = z x half of a view: the plane function at the
+ *  center minus its largest change over the box, Σ |pd x m[j][axis] ∓ half x m[j][z]| x h[j], is above 0 (no division)
+ *  @param m The matrix (its values below JO_3D_BOX_MAX_MATRIX_VALUE: the coefficients fit in 32 bits)
+ *  @param axis 0: x, 1: y
+ *  @param a Center: view space x or y
+ *  @param z Center: view space depth
+ *  @param h Half sizes (the space of the object)
+ *  @param half The longest side of the view from the center of the projection (pixels)
+ *  @param pd Projection distance (below JO_3D_BOX_MAX_PROJECTION_DISTANCE)
+ *  @param spread (positive + negative) / 2^JO_3D_BOX_SPREAD_SHIFT added: at least pd x the extent of the box on the axis / 2
+ *  (|u - v| + |u + v| >= 2 |u|), for jo_3d_is_box_too_small()
+ */
+static  __jo_force_inline bool              jo_3d_is_box_beyond_sides(const jo_fixed (* const m)[3], const int axis, const jo_fixed a,
+                                                                      const jo_fixed z, const jo_fixed * const h, const int half,
+                                                                      const jo_fixed pd, unsigned long long * const spread)
+{
+    const long long                         along = (long long)a * pd;
+    const long long                         depth = (long long)z * JO_MULT_BY_65536(half);
+    unsigned long long                      positive;
+    unsigned long long                      negative;
+    jo_fixed                                p;
+    jo_fixed                                q;
+    int                                     j;
+
+    positive = 0;
+    negative = 0;
+    for (j = 0; j < 3; ++j)
+    {
+        const unsigned int                  extent = (unsigned int)h[j];
+
+        if (extent == 0)
+            continue;
+        // (p rounded down: one more covers it)
+        p = (jo_fixed)(((long long)m[j][axis] * pd) >> 16);
+        q = m[j][2] * half;
+        positive += (unsigned long long)(jo_3d_unsigned_abs(p - q) + 1) * extent;
+        negative += (unsigned long long)(jo_3d_unsigned_abs(p + q) + 1) * extent;
+    }
+    if ((along - depth > 0 && (unsigned long long)(along - depth) > positive) ||
+        (-along - depth > 0 && (unsigned long long)(-along - depth) > negative))
+        return (true);
+    *spread += (positive >> JO_3D_BOX_SPREAD_SHIFT) + (negative >> JO_3D_BOX_SPREAD_SHIFT);
+    return (false);
+}
+
+/** @brief Check if an oriented box is smaller on the screen than jo_3d_set_min_screen_size(), without division: its size on
+ *  the screen is at most 2 x (its extents on the screen and in depth x pd) / its nearest depth; 3 for 2, as
+ *  jo_3d_is_too_small()
+ *  @param spread The sums of jo_3d_is_box_beyond_sides() (both axes)
+ *  @param nearest Depth of its nearest point (above 0)
+ *  @param ez Its extent in depth
+ *  @param pd Projection distance
+ *  @remarks Not inlined: inlined, GCC took its 32 bits values as 64 bits values (3 products for one); ez and pd unsigned:
+ *           signed, GCC 8 multiplied the sign of ez too
+ */
+static __attribute__((noinline)) bool      jo_3d_is_box_too_small(const unsigned long long spread, const jo_fixed nearest, const unsigned int ez,
+                                                                   const unsigned int pd)
+{
+    unsigned long long                      size;
+
+    if (spread >= JO_3D_BOX_SPREAD_MAX)
+        return (false);
+    // (the sums rounded down: one more per term)
+    size = JO_MULT_BY_2(spread) + JO_3D_BOX_SPREAD_ROUNDING + (unsigned long long)ez * pd;
+    return (JO_MULT_BY_2(size) + size < (unsigned long long)(unsigned int)nearest * (unsigned int)__jo_3d_min_screen_size);
+}
+
+/** @brief Check if an oriented bounding box can be seen with the matrix of a CPU in a window (see jo_3d_is_bounding_box_seen())
+ *  @param ctx The CPU
+ *  @param window The window it draws in
+ */
+static bool                                 jo_3d_is_bounding_box_seen_in(const jo_3d_cpu_context * const ctx, const int window,
+                                                                          const jo_pos3D_fixed * const center,
+                                                                          const jo_pos3D_fixed * const half_size)
+{
+    const jo_fixed                          (*m)[3];
+    const jo_fixed                          *h;
+    const jo_vdp1_window                    *w;
+    jo_pos3D_fixed                          v;
+    unsigned long long                      depth_extent;
+    unsigned long long                      spread;
+    long long                               ez;
+    int                                     cx;
+    int                                     cy;
+    int                                     right;
+    int                                     bottom;
+    int                                     j;
+
+    m = (const jo_fixed (*)[3])ctx->matrix;
+    h = (const jo_fixed *)half_size;
+    if (h[0] < 0 || h[1] < 0 || h[2] < 0 || *ctx->projection_distance >= JO_3D_BOX_MAX_PROJECTION_DISTANCE)
+        return (true);
+    depth_extent = 0;
+    for (j = 0; j < 3; ++j)
+    {
+        if (jo_3d_unsigned_abs(m[j][0]) >= JO_3D_BOX_MAX_MATRIX_VALUE || jo_3d_unsigned_abs(m[j][1]) >= JO_3D_BOX_MAX_MATRIX_VALUE ||
+            jo_3d_unsigned_abs(m[j][2]) >= JO_3D_BOX_MAX_MATRIX_VALUE)
+            return (true);
+        depth_extent += (unsigned long long)jo_3d_unsigned_abs(m[j][2]) * (unsigned int)h[j];
+    }
+    jo_3d_transform_point_by(m, center, &v);
+    ez = (long long)(depth_extent >> 16) + 1;
+    w = &__jo_vdp1_windows[window];
+    if ((long long)v.z + ez < *ctx->near_z || (long long)v.z - ez > w->zlimit)
+        return (false);
+    right = w->screen ? w->right - w->left : __jo_vdp1_system_clip_right;
+    bottom = w->screen ? w->bottom - w->top : __jo_vdp1_system_clip_bottom;
+    cx = JO_3D_WINDOW_CX(w);
+    cy = JO_3D_WINDOW_CY(w);
+    spread = 0;
+    if (jo_3d_is_box_beyond_sides(m, 0, v.x, v.z, h, JO_MAX(cx, right - cx), *ctx->projection_distance, &spread) ||
+        jo_3d_is_box_beyond_sides(m, 1, v.y, v.z, h, JO_MAX(cy, bottom - cy), *ctx->projection_distance, &spread))
+        return (false);
+    // (last: only the boxes on the screen pay for it)
+    return (__jo_3d_min_screen_size <= 0 || (long long)v.z <= ez ||
+            !jo_3d_is_box_too_small(spread, v.z - (jo_fixed)ez, (unsigned int)ez, (unsigned int)*ctx->projection_distance));
+}
+
+bool                                        jo_3d_is_bounding_box_seen(const jo_pos3D_fixed * const center, const jo_pos3D_fixed * const half_size)
+{
+    __jo_3d_master.matrix = JO_3D_CURRENT_MATRIX;
+    return (jo_3d_is_bounding_box_seen_in(&__jo_3d_master, __jo_vdp1_current_window, center, half_size));
+}
+
+bool                                        jo_3d_slave_is_bounding_box_seen(const jo_pos3D_fixed * const center,
+                                                                             const jo_pos3D_fixed * const half_size)
+{
+#ifdef JO_COMPILE_WITH_DUAL_CPU_SUPPORT
+    return (jo_3d_is_bounding_box_seen_in(&__jo_3d_slave, __jo_3d_slave_window, center, half_size));
+#else
+    // (no slave CPU: the master CPU runs its jobs)
+    return (jo_3d_is_bounding_box_seen(center, half_size));
 #endif
 }
 
@@ -11882,7 +12400,7 @@ bool                                        jo_3d_set_fog(const jo_color color, 
     __jo_3d_fog.start = start;
     __jo_3d_fog.end = end;
     __jo_3d_fog.scale = (unsigned int)(((unsigned long long)JO_3D_FOG_CURVE_STEPS << (32 + JO_3D_FOG_FRACTION_BITS)) / (unsigned int)(end - start));
-    if (__jo_3d_fog.curve[JO_3D_FOG_CURVE_STEPS] == 0)
+    if (!__jo_3d_fog.curve_set)
         jo_3d_set_fog_curve(JO_3D_FOG_LINEAR);
     __jo_3d_fog.enabled = true;
     return (true);
@@ -11904,6 +12422,7 @@ void                                        jo_3d_set_fog_curve(const jo_3d_fog_
     }
     for (JO_ZERO(i); i < JO_3D_FOG_CURVE_POINTS; ++i)
         __jo_3d_fog.curve[i] = (unsigned short)(i * (JO_3D_FOG_OPAQUE / JO_3D_FOG_CURVE_STEPS));
+    __jo_3d_fog.curve_set = true;
 }
 
 void                                        jo_3d_set_fog_custom_curve(const unsigned short factors[JO_3D_FOG_CURVE_POINTS])
@@ -11912,6 +12431,7 @@ void                                        jo_3d_set_fog_custom_curve(const uns
 
     for (JO_ZERO(i); i < JO_3D_FOG_CURVE_POINTS; ++i)
         __jo_3d_fog.curve[i] = (unsigned short)JO_MIN(factors[i], JO_3D_FOG_OPAQUE);
+    __jo_3d_fog.curve_set = true;
 }
 
 void                                        jo_3d_set_fog_culling(const bool enabled)

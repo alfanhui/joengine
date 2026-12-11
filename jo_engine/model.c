@@ -52,6 +52,7 @@
 #include "jo/model.h"
 #include "internal/3d.h"
 #include "internal/model.h"
+#include "internal/tools.h"
 
 /** @brief Size of the header of a JOM file */
 # define JO_3D_MODEL_HEADER_SIZE                (24)
@@ -132,6 +133,13 @@ static bool                                 jo_3d_model_count_fits(const unsigne
     return (chunk >= 4 && count <= (chunk - 4) / element);
 }
 
+/** @brief A key of the animations of a skeleton: the root (3 fixed), the angles of the bones (3 x s16 each), aligned on 4
+ *  bytes */
+static  __jo_force_inline unsigned int      jo_3d_model_key_size(const jo_3d_model * const model)
+{
+    return ((sizeof(jo_pos3D_fixed) + model->bone_count * 3 * sizeof(jo_angle) + 3) & ~3u);
+}
+
 /** @brief The keys of the animations of a model are in their chunk, at least 1 key and a time between 2 keys
  *  @param model Model (its bones and its animations loaded)
  *  @param size Size of the chunk of the animations (from its count)
@@ -143,7 +151,7 @@ static bool                                 jo_3d_model_animations_fit(const jo_
     unsigned int                            key_size;
     register unsigned int                   i;
 
-    key_size = (12 + model->bone_count * 6 + 3) & ~3;
+    key_size = jo_3d_model_key_size(model);
     for (JO_ZERO(i); i < model->animation_count; ++i)
     {
         a = &model->animations[i];
@@ -1008,6 +1016,27 @@ jo_3d_model                                 *__jo_3d_load_model_for_tint(const c
 
 #endif /* JO_COMPILE_WITH_FS_SUPPORT */
 
+/** @brief The color lookup table of a textured polygon from the "MLUT" chunk: the table of another 16 colors texture of
+ *  the model (the same pixels in other colors), kept when the texture is not in 16 colors with a table
+ *  @param model The model
+ *  @param material The material of the polygon
+ *  @param a Its attribute (the texture set)
+ */
+static void                                 jo_3d_model_set_material_lut(const jo_3d_model * const model, const unsigned int material,
+                                                                         jo_3d_polygon_attribute * const a)
+{
+    int                                     lut;
+
+    if (model->material_luts == JO_NULL || material >= model->material_count ||
+        (a->draw_mode & JO_VDP1_COLOR_MODE_MASK) != JO_VDP1_COLOR_MODE_16_LOOKUP)
+        return;
+    lut = model->material_luts[material];
+    if (lut < 0 || (unsigned int)lut >= model->texture_count || model->textures[lut] < 0 ||
+        __jo_sprite_lut[model->textures[lut]] == 0)
+        return;
+    a->color = __jo_sprite_lut[model->textures[lut]];
+}
+
 /** @brief Set the attributes of the polygons from their materials */
 JO_LOW_WORK_RAM_CODE
 static void                                 jo_3d_model_set_attributes(jo_3d_model * const model, const unsigned short * const gouraud)
@@ -1033,6 +1062,9 @@ static void                                 jo_3d_model_set_attributes(jo_3d_mod
         if (m == JO_NULL)
             continue;
         a = &mesh->data.attributes[k];
+        // (before the copies of the tables with a light: made from the table of the material)
+        if (texture >= 0)
+            jo_3d_model_set_material_lut(model, model->polygon_materials[k], a);
         a->plane = (m->flags & JO_3D_MATERIAL_DUAL_PLANE) ? JO_3D_DUAL_PLANE : JO_3D_SINGLE_PLANE;
         // (both: the depth of the previous polygon, a decal on the face drawn just before it)
         if ((m->flags & JO_3D_MATERIAL_SORT_PREVIOUS) == JO_3D_MATERIAL_SORT_PREVIOUS)
@@ -1227,8 +1259,7 @@ void                                        jo_3d_model_get_pose(const jo_3d_mod
         jo_memset(pose, 0, sizeof(*pose));
         return;
     }
-    // A key: the root (3 fixed), the angles of the bones (3 x s16 each), aligned on 4 bytes
-    key_size = (12 + model->bone_count * 6 + 3) & ~3;
+    key_size = jo_3d_model_key_size(model);
     if (time < 0)
         time = 0;
     if (a->flags & JO_3D_ANIMATION_LOOP)
@@ -1236,15 +1267,25 @@ void                                        jo_3d_model_get_pose(const jo_3d_mod
         // (the divisions by the division unit of the CPU, see jo_int_div(): several poses per character and per frame. The
         // duration unsigned: 65535 keys of 65535 ticks overflow an int; from 2^31, any time is under it)
         total = (unsigned int)a->key_count * a->key_ticks;
-        if (total <= 0x7FFFFFFFu)
+        if ((unsigned int)time >= total)
             time -= jo_int_div(time, (int)total) * (int)total;
         key = jo_3d_model_key_of(time, a->key_ticks, &frac);
         next = key + 1 < a->key_count ? key + 1 : 0;
     }
     else if ((unsigned int)time >= (unsigned int)(a->key_count - 1) * a->key_ticks)
     {
-        key = next = a->key_count - 1;
-        frac = 0;
+        k0 = model->animation_data + a->offset + (a->key_count - 1) * key_size;
+        pose->root.x = ((const jo_fixed *)k0)[0];
+        pose->root.y = ((const jo_fixed *)k0)[1];
+        pose->root.z = ((const jo_fixed *)k0)[2];
+        a0 = (const jo_angle *)(k0 + 12);
+        for (JO_ZERO(b); b < model->bone_count; ++b, a0 += 3)
+        {
+            pose->angles[b][0] = a0[0];
+            pose->angles[b][1] = a0[1];
+            pose->angles[b][2] = a0[2];
+        }
+        return;
     }
     else
     {
@@ -1260,9 +1301,12 @@ void                                        jo_3d_model_get_pose(const jo_3d_mod
     a0 = (const jo_angle *)(k0 + 12);
     a1 = (const jo_angle *)(k1 + 12);
     for (JO_ZERO(b); b < model->bone_count; ++b, a0 += 3, a1 += 3)
+    {
+#pragma GCC unroll 3
         for (JO_ZERO(j); j < 3; ++j)
             // The shortest way (the difference of 2 angles is an angle; x frac (0 to 255): under 2^23)
             pose->angles[b][j] = (jo_angle)(a0[j] + jo_shift_right8_small(((jo_angle)(a1[j] - a0[j])) * frac));
+    }
 }
 
 void                                        jo_3d_pose_blend(const jo_3d_model * const model, jo_3d_pose * const pose,
@@ -1276,8 +1320,11 @@ void                                        jo_3d_pose_blend(const jo_3d_model *
     pose->root.y += jo_shift_right8(other->root.y - pose->root.y) * weight;
     pose->root.z += jo_shift_right8(other->root.z - pose->root.z) * weight;
     for (JO_ZERO(b); b < model->bone_count; ++b)
+    {
+#pragma GCC unroll 3
         for (JO_ZERO(j); j < 3; ++j)
             pose->angles[b][j] = (jo_angle)(pose->angles[b][j] + jo_shift_right8(((jo_angle)(other->angles[b][j] - pose->angles[b][j])) * weight));
+    }
 }
 
 /** @brief A matrix: 4 rows of 3 (see jo_3d_get_matrix()) */
@@ -1686,6 +1733,19 @@ int                                         jo_3d_model_find_morph(const jo_3d_m
     return (-1);
 }
 
+unsigned int                                jo_3d_model_animation_size(const jo_3d_model * const model)
+{
+    unsigned int                            size;
+    register unsigned int                   k;
+
+    size = model->bone_count * sizeof(jo_3d_bone) + model->skin_count * sizeof(jo_3d_skin_point);
+    for (JO_ZERO(k); k < model->animation_count; ++k)
+        size += model->animations[k].key_count * jo_3d_model_key_size(model);
+    for (JO_ZERO(k); k < model->morph_count; ++k)
+        size += model->morphs[k].frame_count * model->morph_frame_size;
+    return (size);
+}
+
 int                                         jo_3d_model_morph_duration(const jo_3d_model * const model, const int morph)
 {
     const jo_3d_morph                       *m;
@@ -1694,6 +1754,26 @@ int                                         jo_3d_model_morph_duration(const jo_
         return (0);
     m = &model->morphs[morph];
     return ((m->flags & JO_3D_MORPH_LOOP ? m->frame_count : m->frame_count - 1) * m->frame_ticks);
+}
+
+/* A weighted sum in Q8, using two 16-bit products. */
+static __jo_force_inline int                jo_3d_morph_lerp(const short **first, const short **second, const short weights[2])
+{
+    const short                             *p = *first;
+    const short                             *q = *second;
+    const short                             *coefficients = weights;
+    int                                     value;
+
+    __asm__ ("clrmac\n\t"
+             "mac.w @%1+, @%3+\n\t"
+             "mac.w @%2+, @%3+\n\t"
+             "sts macl, %0"
+             : "=r" (value), "+&r" (p), "+&r" (q), "+&r" (coefficients)
+             : "m" (*(const short (*)[2])weights)
+             : "mach", "macl", "memory");
+    *first = p;
+    *second = q;
+    return (value);
 }
 
 /** @brief The points (and the normals) of a time of a vertex animation in polygon data of the model
@@ -1728,7 +1808,7 @@ static bool                                 jo_3d_model_morph_frame(const jo_3d_
     if (m->flags & JO_3D_MORPH_LOOP)
     {
         total = (unsigned int)m->frame_count * m->frame_ticks;
-        if (total <= 0x7FFFFFFFu)
+        if ((unsigned int)time >= total)
             time -= jo_int_div(time, (int)total) * (int)total;
         frame = jo_3d_model_key_of(time, m->frame_ticks, &frac);
         next = frame + 1 < m->frame_count ? frame + 1 : 0;
@@ -1748,11 +1828,23 @@ static bool                                 jo_3d_model_morph_frame(const jo_3d_
     out = (jo_fixed *)d->points;
     // A value: a + (b - a) x frac / 256 (x 256: under 2^23), then x 2^shift: x 2^(shift - 8), or x 2^shift then / 256 (a
     // shift of 8 and multiplications: the shifts by a variable count are routines of the library of the compiler on the SH-2)
-    scale = model->morph_shift >= 8 ? 1 << (model->morph_shift - 8) : 1 << model->morph_shift;
-    for (JO_ZERO(k); k < d->point_count * 3; ++k)
+    const short                             weights[2] = {(short)(256 - frac), (short)frac};
+    const short                             *first = f0;
+    const short                             *second = f1;
+    if (model->morph_shift >= 8)
     {
-        v = (f0[k] * 256 + (f1[k] - f0[k]) * frac) * scale;
-        out[k] = model->morph_shift >= 8 ? v : jo_shift_right8(v);
+        scale = (int)__jo_bits[model->morph_shift - 8];
+        for (JO_ZERO(k); k < d->point_count * 3; ++k)
+            out[k] = jo_3d_morph_lerp(&first, &second, weights) * scale;
+    }
+    else
+    {
+        scale = (int)__jo_bits[model->morph_shift];
+        for (JO_ZERO(k); k < d->point_count * 3; ++k)
+        {
+            v = jo_3d_morph_lerp(&first, &second, weights) * scale;
+            out[k] = jo_shift_right8(v);
+        }
     }
     // The normals of the polygons: the ones of the nearest frame (the polygons of the model when none is lit)
     if (model->morph_normals && d->polygons != model->mesh->data.polygons)
@@ -1805,7 +1897,7 @@ bool                                        jo_3d_slave_model_draw_morph(const j
  */
 static bool                                 jo_3d_model_chunk_seen(const unsigned char * const p, unsigned int * const seen)
 {
-    static const char                       tags[] = "PNTSQUADQMATMATLTIMGTEXTNTABCNRMVCOLGOURGRUPBONEANIMMRPHSKIN";
+    static const char                       tags[] = "PNTSQUADQMATMATLTIMGTEXTNTABCNRMVCOLGOURGRUPBONEANIMMRPHSKINMLUT";
     unsigned int                            k;
 
     for (JO_ZERO(k); k < sizeof(tags) / 4; ++k)
@@ -1866,6 +1958,7 @@ static jo_3d_model                          *jo_3d_create_model(const unsigned c
     unsigned int                            storage_polygons;
     unsigned int                            storage_textures;
     unsigned int                            qmat_count;
+    unsigned int                            mlut_count;
     unsigned int                            cnrm_count;
     unsigned int                            vcol_count;
     unsigned int                            gouraud_size;
@@ -1877,6 +1970,7 @@ static jo_3d_model                          *jo_3d_create_model(const unsigned c
 
     wrong = false;
     JO_ZERO(qmat_count);
+    JO_ZERO(mlut_count);
     JO_ZERO(cnrm_count);
     JO_ZERO(vcol_count);
     JO_ZERO(gouraud_size);
@@ -1955,6 +2049,11 @@ static jo_3d_model                          *jo_3d_create_model(const unsigned c
         {
             model->material_count = count;
             model->materials = (jo_3d_material *)jo_3d_model_copy(model, p + 12, count * sizeof(jo_3d_material));
+        }
+        else if (jo_3d_model_is_tag(p, "MLUT"))
+        {
+            mlut_count = count;
+            model->material_luts = (short *)jo_3d_model_copy(model, p + 12, count * sizeof(short));
         }
         else if (jo_3d_model_is_tag(p, "TIMG"))
         {
@@ -2064,6 +2163,9 @@ static jo_3d_model                          *jo_3d_create_model(const unsigned c
             wrong = true;
     }
     // (a "QMAT" chunk of 0 materials: its table was read for each polygon, after its end)
+    // (a table of the color lookup tables shorter than the materials: read after its end)
+    if (model->material_luts != JO_NULL && mlut_count < model->material_count)
+        wrong = true;
     if ((model->polygon_materials != JO_NULL && qmat_count < polygon_count) ||
         (gouraud != JO_NULL && gouraud_size < polygon_count * 4 * sizeof(unsigned short)))
         wrong = true;
@@ -2251,6 +2353,8 @@ static void                                 jo_3d_model_free(jo_3d_model * const
         jo_free(model->materials);
     if (model->polygon_materials != JO_NULL)
         jo_free(model->polygon_materials);
+    if (model->material_luts != JO_NULL)
+        jo_free(model->material_luts);
     if (model->textures != JO_NULL)
         jo_free(model->textures);
     if (model->normals != JO_NULL)

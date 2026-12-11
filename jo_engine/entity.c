@@ -108,18 +108,27 @@ static void                         *__jo_entities_memory = JO_NULL;
 static int                          __jo_entity_count = 0;
 /** @brief The entities with the flag JO_ENTITY_FLAG_SOLID, in their order (see __jo_entities_list_solids()): the collisions
  *  read them, not all the entities (most entities are not solid: each one cost a line of the cache) */
+/* Keep word offsets in 16 bits, without multiplying by the entity size in every query. */
+_Static_assert(sizeof(jo_entity) % sizeof(unsigned int) == 0 &&
+               (JO_ENTITY_MAX - 1) * (sizeof(jo_entity) / sizeof(unsigned int)) <= 0xffffu,
+               "Solid entity offsets must fit in 16 bits");
 static unsigned short               __jo_entity_solids[JO_ENTITY_MAX];
 static int                          __jo_entity_solid_count = 0;
 
 /** @brief List the solid entities (after the loading, at each jo_entities_update(), see jo_entity_set_solid()) */
 static void                         __jo_entities_list_solids(void)
 {
+    const jo_entity                 *e;
+    unsigned int                    offset = 0;
     int                             k;
     int                             n;
 
-    for (k = 0, n = 0; k < __jo_entity_count; ++k)
-        if (__jo_entities[k].flags & JO_ENTITY_FLAG_SOLID)
-            __jo_entity_solids[n++] = (unsigned short)k;
+    for (e = __jo_entities, k = 0, n = 0; k < __jo_entity_count; ++k, ++e)
+    {
+        if (e->flags & JO_ENTITY_FLAG_SOLID)
+            __jo_entity_solids[n++] = (unsigned short)offset;
+        offset += sizeof(jo_entity) / sizeof(unsigned int);
+    }
     __jo_entity_solid_count = n;
 }
 static jo_level_prop_record         *__jo_entity_props = JO_NULL;
@@ -637,8 +646,6 @@ void                                jo_entities_set_wake(const int distance, con
 void                                jo_entities_update(const jo_pos3D_fixed * const player, const int elapsed)
 {
     int                             k;
-    int                             dx;
-    int                             dz;
     __jo_entity_pending             *p;
     jo_entity                       *e;
 
@@ -673,11 +680,12 @@ void                                jo_entities_update(const jo_pos3D_fixed * co
             continue;
         // (from the edge of its cylinder: a trigger zone wider than a short wake distance missed the player who went in it
         // near its edge, and his exit)
-        dx = JO_ABS(jo_fixed2int(e->position.x - player->x)) - e->radius;
-        dz = JO_ABS(jo_fixed2int(e->position.z - player->z)) - e->radius;
         // (seen: drawn in the last frame, see jo_entities_prepare_draw())
-        if (e->timer > 0 || (__jo_entity_wake_distance > 0 && dx < __jo_entity_wake_distance && dz < __jo_entity_wake_distance) ||
-                (__jo_entity_wake_when_seen && e->view_distance >= 0))
+        if (e->timer > 0 ||
+            (__jo_entity_wake_distance > 0 &&
+             JO_ABS(jo_fixed2int(e->position.x - player->x)) - e->radius < __jo_entity_wake_distance &&
+             JO_ABS(jo_fixed2int(e->position.z - player->z)) - e->radius < __jo_entity_wake_distance) ||
+            (__jo_entity_wake_when_seen && e->view_distance >= 0))
             e->cls->update(e, elapsed);
     }
 }
@@ -708,7 +716,7 @@ int                                 jo_entity_view_distance(const jo_entity * co
     dx = JO_ABS(jo_fixed2int(entity->position.x - __jo_entity_player.x));
     dz = JO_ABS(jo_fixed2int(entity->position.z - __jo_entity_player.z));
     // (a magnified view: the distance of the details as it is seen)
-    distance = dx > dz ? dx + ((dz * 3) >> 3) : dz + ((dx * 3) >> 3);
+    distance = jo_distance_2d_approx(dx, dz);
     // (no division most of the time: a scale of 1. JO_OPAQUE(): else GCC divides in all the cases)
     if (__jo_entity_lod_scale != 1)
     {
@@ -875,6 +883,169 @@ static bool                         __jo_entity_class_on_slave(const jo_entity *
             return (true);
     return (false);
 }
+
+/** @brief The entities the auto aim can choose, in their order (see jo_entities_auto_aim()): the classes of the entities
+ *  don't change after the loading of the level (about 300 entities, 30 targets)
+ */
+static unsigned short               __jo_auto_aim_targets[JO_AUTO_AIM_MAX_TARGETS];
+/** @brief Number of targets, -1: more than JO_AUTO_AIM_MAX_TARGETS (all the entities are looked at) */
+static int                          __jo_auto_aim_target_count;
+/** @brief The entities of the list: the first one, their number, the generation of the cells (a level loaded), the filter */
+static jo_entity                    *__jo_auto_aim_first_entity = JO_NULL;
+static int                          __jo_auto_aim_entity_count = -1;
+static unsigned short               __jo_auto_aim_generation;
+static jo_auto_aim_class_function   __jo_auto_aim_class = JO_NULL;
+/** @brief The direction of the shot on the ground: x this (and the shortest one, under it the shot is vertical) */
+#define JO_AUTO_AIM_GROUND_UNIT             (1024)
+#define JO_AUTO_AIM_GROUND_MIN              (64)
+/** @brief The score of a target: its distance to the line of the shot x this, divided by its tolerance */
+#define JO_AUTO_AIM_SCORE_UNIT              (1024)
+/** @brief No target scored yet */
+#define JO_AUTO_AIM_NO_SCORE                (0x7FFFFFFF)
+
+static void                         jo_auto_aim_update_targets(const jo_auto_aim_class_function is_target_class)
+{
+    jo_entity                       *e;
+    int                             k;
+
+    if (jo_entity_get(0) == __jo_auto_aim_first_entity && jo_entity_count() == __jo_auto_aim_entity_count &&
+        jo_cells_generation() == __jo_auto_aim_generation && is_target_class == __jo_auto_aim_class)
+        return;
+    __jo_auto_aim_first_entity = jo_entity_get(0);
+    __jo_auto_aim_entity_count = jo_entity_count();
+    __jo_auto_aim_generation = jo_cells_generation();
+    __jo_auto_aim_class = is_target_class;
+    __jo_auto_aim_target_count = 0;
+    for (k = 0; (e = jo_entity_get(k)) != JO_NULL; ++k)
+        if (is_target_class(e))
+        {
+            if (__jo_auto_aim_target_count == JO_AUTO_AIM_MAX_TARGETS)
+            {
+                __jo_auto_aim_target_count = -1;
+                return;
+            }
+            __jo_auto_aim_targets[__jo_auto_aim_target_count++] = (unsigned short)k;
+        }
+}
+
+bool                                jo_entities_auto_aim(const jo_pos3D_fixed * const eye, jo_pos3D_fixed * const dir, const int max_distance,
+                                                         const jo_auto_aim_class_function is_target_class,
+                                                         const jo_auto_aim_target_function get_target, const jo_line_clear_function is_clear)
+{
+    jo_auto_aim_target              target;
+    jo_entity                       *e;
+    jo_pos3D_fixed                  chest;
+    jo_pos3D_fixed                  best_dir;
+    int                             hx;
+    int                             hz;
+    int                             hlen;
+    int                             tx;
+    int                             tz;
+    int                             ty;
+    int                             forward;
+    int                             lateral;
+    int                             allowed;
+    int                             score;
+    int                             best_score;
+    int                             length;
+    int                             ray_y;
+    int                             feet;
+    int                             k;
+    bool                            found;
+
+    // The direction of the shot on the ground
+    hx = jo_fixed2int(dir->x * JO_AUTO_AIM_GROUND_UNIT);
+    hz = jo_fixed2int(dir->z * JO_AUTO_AIM_GROUND_UNIT);
+    hlen = (int)jo_sqrt((unsigned int)(hx * hx + hz * hz));
+    if (hlen < JO_AUTO_AIM_GROUND_MIN)
+        return (false);
+    found = false;
+    best_score = JO_AUTO_AIM_NO_SCORE;
+    jo_auto_aim_update_targets(is_target_class);
+    // (the list of the targets, else all the entities)
+    for (k = 0; (e = jo_entity_get(__jo_auto_aim_target_count < 0 ? k : k < __jo_auto_aim_target_count ? __jo_auto_aim_targets[k] : -1)) != JO_NULL; ++k)
+    {
+        if ((e->flags & (JO_ENTITY_FLAG_DEAD | JO_ENTITY_FLAG_HIDDEN)) || !get_target(e, &target))
+            continue;
+        if (jo_distance_2d_approx(JO_ABS(jo_fixed2int(e->position.x - eye->x)), JO_ABS(jo_fixed2int(e->position.z - eye->z))) > max_distance)
+            continue;
+        // (world units: in front of the eye, the distance from the line of the shot on the ground)
+        tx = jo_fixed2int(e->position.x - eye->x);
+        tz = jo_fixed2int(e->position.z - eye->z);
+        forward = jo_int_div(tx * hx + tz * hz, hlen);
+        if (forward < target.radius)
+            continue;
+        lateral = jo_int_div(JO_ABS(tx * hz - tz * hx), hlen);
+        allowed = target.radius + target.margin_side;
+        if (lateral > allowed)
+            continue;
+        // (the height of the shot over it: at most the margin over its top or under its feet)
+        ray_y = jo_fixed2int(eye->y) + jo_int_div(jo_fixed2int(dir->y * forward) * JO_AUTO_AIM_GROUND_UNIT, hlen);
+        feet = jo_fixed2int(e->position.y);
+        if (ray_y > feet + target.margin_height || ray_y < feet - target.top - target.margin_height)
+            continue;
+        chest = e->position;
+        chest.y -= jo_int2fixed(target.aim_height);
+        if (!is_clear(eye, &chest))
+            continue;
+        // The shot already hits it: it stays where the player aimed
+        if (target.keep_aim && lateral <= target.radius && ray_y <= feet && ray_y >= feet - target.top)
+        {
+            if (lateral < best_score)
+            {
+                best_score = lateral;
+                best_dir = *dir;
+                found = true;
+            }
+            continue;
+        }
+        // (the nearest to the line of the shot, relative to its tolerance)
+        score = jo_int_div(lateral * JO_AUTO_AIM_SCORE_UNIT, JO_MAX(allowed, 1));
+        if (found && score >= best_score)
+            continue;
+        tx = jo_fixed2int(chest.x - eye->x);
+        ty = jo_fixed2int(chest.y - eye->y);
+        tz = jo_fixed2int(chest.z - eye->z);
+        length = (int)jo_sqrt((unsigned int)(tx * tx + ty * ty + tz * tz));
+        if (length < 1)
+            continue;
+        best_dir.x = (chest.x - eye->x) / length;
+        best_dir.y = (chest.y - eye->y) / length;
+        best_dir.z = (chest.z - eye->z) / length;
+        best_score = score;
+        found = true;
+    }
+    if (found)
+        *dir = best_dir;
+    return (found);
+}
+
+#ifdef JO_COMPILE_WITH_DUAL_CPU_SUPPORT
+
+/** @brief The share of the cells of the master CPU at an end (see jo_entities_auto_slave_share()): it can't take more cells */
+#define JO_ENTITIES_CELLS_SHARE_EDGE        (128)
+/** @brief The master CPU waited this long for the slave CPU (microseconds): entities back to the master CPU */
+#define JO_ENTITIES_MASTER_WAIT             (300)
+/** @brief The slave CPU waited this long for work (microseconds): entities back to the slave CPU */
+#define JO_ENTITIES_SLAVE_IDLE              (1000)
+
+static int                          __jo_entities_slave_share = JO_ENTITIES_SLAVE_SHARE_MAX;
+
+int                                 jo_entities_auto_slave_share(void)
+{
+    const int                       cells = jo_cells_get_share();
+
+    // (the slave CPU idle: back to it, whatever the cells; with the share of the cells only at 0, 9 characters in front of
+    // the camera kept all the entities on the slave CPU (23 ms) while the master CPU waited 16 ms)
+    if ((cells <= JO_ENTITIES_CELLS_SHARE_EDGE || cells >= JO_CELLS_DEFAULT_MAX_SHARE - JO_ENTITIES_CELLS_SHARE_EDGE) &&
+        jo_core_master_wait_time() > JO_ENTITIES_MASTER_WAIT)
+        __jo_entities_slave_share = JO_MAX(JO_ENTITIES_SLAVE_SHARE_MIN, __jo_entities_slave_share - JO_ENTITIES_SLAVE_SHARE_STEP);
+    else if (jo_core_slave_idle_time() > JO_ENTITIES_SLAVE_IDLE)
+        __jo_entities_slave_share = JO_MIN(JO_ENTITIES_SLAVE_SHARE_MAX, __jo_entities_slave_share + JO_ENTITIES_SLAVE_SHARE_STEP);
+    return (__jo_entities_slave_share);
+}
+
+#endif
 
 void                                jo_entities_prepare_draw(const int slave_share)
 {
@@ -1301,7 +1472,7 @@ jo_entity                           *jo_entities_ray_hit(const jo_pos3D_fixed * 
     found = JO_NULL;
     for (k = 0; k < __jo_entity_solid_count; ++k)
     {
-        e = &__jo_entities[__jo_entity_solids[k]];
+        e = (jo_entity *)((unsigned char *)__jo_entities + __jo_entity_solids[k] * sizeof(unsigned int));
         if (!(e->flags & JO_ENTITY_FLAG_SOLID) || (e->flags & JO_ENTITY_FLAG_DISABLED))
             continue;
         px = jo_fixed2int(e->position.x - origin->x);
@@ -1384,13 +1555,16 @@ static bool                         __jo_entity_blocks(const jo_entity * const e
         return (false);
     if (e->box_z > 0)
     {
+        jo_fixed                    sin_yaw;
+        jo_fixed                    cos_yaw;
+
         // A box turned with the entity (a vehicle: longer than wide): in its space (it looks toward (sin yaw, cos yaw))
-        lx = jo_fixed2int(dx * jo_cos(e->yaw) - dz * jo_sin(e->yaw));
-        lz = jo_fixed2int(dx * jo_sin(e->yaw) + dz * jo_cos(e->yaw));
+        jo_sincos(e->yaw, &sin_yaw, &cos_yaw);
+        lx = jo_fixed2int(dx * cos_yaw - dz * sin_yaw);
+        lz = jo_fixed2int(dx * sin_yaw + dz * cos_yaw);
         return (JO_ABS(lx) < e->box_x + radius && JO_ABS(lz) < e->box_z + radius);
     }
-    r = e->radius + radius;
-    return (JO_ABS(dx) < r && JO_ABS(dz) < r && dx * dx + dz * dz < r * r);
+    return (dx * dx + dz * dz < r * r);
 }
 
 void                                jo_entity_set_solid(jo_entity * const entity, const bool solid)
@@ -1410,7 +1584,7 @@ jo_entity                           *jo_entities_get_blocking(const jo_fixed x, 
 
     for (k = 0; k < __jo_entity_solid_count; ++k)
     {
-        e = &__jo_entities[__jo_entity_solids[k]];
+        e = (jo_entity *)((unsigned char *)__jo_entities + __jo_entity_solids[k] * sizeof(unsigned int));
         if (e == except || !(e->flags & JO_ENTITY_FLAG_SOLID) || (e->flags & JO_ENTITY_FLAG_DISABLED))
             continue;
         if (__jo_entity_blocks(e, x, z, radius))
@@ -1436,7 +1610,7 @@ bool                                jo_entities_is_blocked_at(const jo_fixed x, 
     top = y - jo_int2fixed(height);
     for (k = 0; k < __jo_entity_solid_count; ++k)
     {
-        e = &__jo_entities[__jo_entity_solids[k]];
+        e = (jo_entity *)((unsigned char *)__jo_entities + __jo_entity_solids[k] * sizeof(unsigned int));
         if (e == except || !(e->flags & JO_ENTITY_FLAG_SOLID) || (e->flags & JO_ENTITY_FLAG_DISABLED))
             continue;
         if (top >= e->position.y || y <= e->position.y - jo_int2fixed(e->height))

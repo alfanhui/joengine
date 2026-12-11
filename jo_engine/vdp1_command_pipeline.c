@@ -36,6 +36,7 @@
 #include "jo/smpc.h"
 #include "jo/time.h"
 #include "jo/core.h"
+#include "jo/tate.h"
 #include "jo/math.h"
 #include "jo/tools.h"
 #include "jo/malloc.h"
@@ -151,6 +152,7 @@ typedef unsigned int                        __attribute__((may_alias)) jo_vdp1_w
 # define JO_VDP1_LINK(OFFSET)               ((OFFSET) >> 3)
 /** @brief Radix sort: 256 buckets per byte */
 # define JO_VDP1_RADIX                      (256)
+# define JO_VDP1_INSERTION_SORT_LIMIT       (12)
 /** @brief Light table count (one per brightness level) */
 # define JO_VDP1_LIGHT_LEVEL_COUNT          (32)
 /** @brief Size of a gouraud table (4 colors) */
@@ -167,6 +169,24 @@ unsigned short                          __jo_vdp1_display_level = 1;
 jo_fixed                                __jo_vdp1_near_z = JO_MULT_BY_65536(JO_TV_WIDTH_2) >> 1;
 short                                   __jo_vdp1_system_clip_right = JO_TV_WIDTH - 1;
 short                                   __jo_vdp1_system_clip_bottom = JO_TV_HEIGHT - 1;
+/** @brief The depth limits of the windows set by the game (see jo_3d_set_depth_limit()): the windows keep the shorter of it and of
+ *  the automatic depth limit (see jo_3d_set_auto_depth_limit()) */
+static jo_fixed                         __jo_vdp1_set_zlimits[JO_VDP1_WINDOW_COUNT];
+/** @brief The automatic depth limit (JO_VDP1_NO_Z_LIMIT: off), its range, the frames left before it grows, the late frames
+ *  seen (see jo_core_get_late_frame_count()) */
+static jo_fixed                         __jo_vdp1_auto_zlimit = JO_VDP1_NO_Z_LIMIT;
+static jo_fixed                         __jo_vdp1_auto_zlimit_min;
+static jo_fixed                         __jo_vdp1_auto_zlimit_max;
+static int                              __jo_vdp1_auto_zlimit_hold;
+static unsigned int                     __jo_vdp1_auto_zlimit_late;
+/** @brief The automatic depth limit: shortened by 1/8 of its range after a slow frame, lengthened by 1/128 per frame */
+# define JO_VDP1_AUTO_ZLIMIT_DOWN_SHIFT     (3)
+# define JO_VDP1_AUTO_ZLIMIT_UP_SHIFT       (7)
+/** @brief Frames on time before the automatic depth limit grows again */
+# define JO_VDP1_AUTO_ZLIMIT_HOLD_FRAMES    (30)
+/** @brief A frame near the most VDP1 commands is slow (within 1/8), the limit grows under 3/4 of them only */
+# define JO_VDP1_AUTO_ZLIMIT_HIGH_SHIFT     (3)
+# define JO_VDP1_AUTO_ZLIMIT_LOW_SHIFT      (2)
 /** @brief The system clipping area in the local coordinates of each window, packed as the positions of the commands (right
  *  in the high half, bottom in the low half, see JO_VDP1_OUTSIDE()) for the pre-clipping of the sprites: a window with its
  *  own local coordinates (a screen of its own) has JO_VDP1_NO_PRE_CLIP_AREA (see jo_vdp1_update_pre_clip_areas()) */
@@ -231,7 +251,7 @@ int                                     __jo_vdp1_depth_bias = 0;
 typedef struct
 {
     jo_vdp1_command                     commands[JO_VDP1_MAX_COMMANDS] __attribute__((aligned(4)));
-    unsigned short                      keys[JO_VDP1_MAX_COMMANDS];
+    unsigned short                      keys[JO_VDP1_MAX_COMMANDS] __attribute__((aligned(4)));
     unsigned short                      window[JO_VDP1_MAX_COMMANDS] __attribute__((aligned(4)));   // (read 2 by 2)
     unsigned int                        count;
     jo_vdp1_window                      windows[JO_VDP1_WINDOW_COUNT]; // The windows at the end of the frame
@@ -316,10 +336,11 @@ static jo_vdp1_command                  __jo_vdp1_dma_commands[JO_VDP1_DMA_END_C
 _Static_assert(JO_VDP1_DMA_TABLE_SIZE <= 32768, "Indirect table of the SCU DMA too big");
 static unsigned int                     __jo_vdp1_dma_table[JO_VDP1_DMA_ENTRIES * 3] __attribute__((aligned(JO_VDP1_DMA_TABLE_ALIGNMENT))) JO_WORK_RAM_ENGINE_WORK_ALIGNED_SECTION;
 /* Radix sort counters (not on the stack: the stack of the slave CPU is small) */
-/* (16 bits: a count is JO_VDP1_MAX_COMMANDS at most, read by mov.w with its sign: under 32768) */
-_Static_assert(JO_VDP1_MAX_COMMANDS < 32768, "radix counters of 16 bits");
-static unsigned short                   __jo_vdp1_radix_low[JO_VDP1_RADIX] JO_WORK_RAM_ENGINE_WORK_SECTION;
-static unsigned short                   __jo_vdp1_radix_high[JO_VDP1_RADIX] JO_WORK_RAM_ENGINE_WORK_SECTION;
+/* (16 bits: after the prefix sum a counter holds a byte offset, up to JO_VDP1_MAX_COMMANDS x 2, read by mov.w with its
+   sign: under 32768) */
+_Static_assert(JO_VDP1_MAX_COMMANDS * sizeof(unsigned short) < 32768, "radix byte offsets of 16 bits");
+static unsigned short                   __jo_vdp1_radix_low[JO_VDP1_RADIX] __attribute__((aligned(4))) JO_WORK_RAM_ENGINE_WORK_SECTION;
+static unsigned short                   __jo_vdp1_radix_high[JO_VDP1_RADIX] __attribute__((aligned(4))) JO_WORK_RAM_ENGINE_WORK_SECTION;
 
 /* Offset of the table to display, 0 if none (JO_SHARED) */
 static volatile unsigned int            __jo_vdp1_pending_table;
@@ -504,6 +525,7 @@ static void                             jo_vdp1_measure_vblank_erase(void)
 
 void                                    __jo_vdp1_init(void)
 {
+    jo_vdp1_command                     *header;
     register unsigned int               i;
     unsigned short                      g;
     volatile unsigned short             *table;
@@ -522,6 +544,18 @@ void                                    __jo_vdp1_init(void)
     jo_vdp1_write_end(JO_VDP1_TABLE_A_OFFSET);
     jo_vdp1_write_end(JO_VDP1_TABLE_B_OFFSET);
     jo_vdp1_write_jump(JO_VDP1_TABLE_A_OFFSET);
+    // The DMA headers and clear polygon only change their coordinates between frames.
+    jo_memset(__jo_vdp1_dma_commands, 0, sizeof(__jo_vdp1_dma_commands));
+    for (JO_ZERO(i); i < JO_VDP1_HEADER_SLOTS; ++i)
+    {
+        header = &__jo_vdp1_dma_commands[i * JO_VDP1_HEADER_COMMANDS];
+        header[0].ctrl = JO_VDP1_CMD_SYSTEM_CLIP;
+        header[1].ctrl = JO_VDP1_CMD_USER_CLIP;
+        header[2].ctrl = JO_VDP1_CMD_LOCAL_COORD;
+    }
+    __jo_vdp1_dma_commands[JO_VDP1_DMA_CLEAR_COMMAND].ctrl = JO_VDP1_CMD_POLYGON;
+    __jo_vdp1_dma_commands[JO_VDP1_DMA_CLEAR_COMMAND].pmod = JO_VDP1_CLEAR_POLYGON_MODE;
+    __jo_vdp1_dma_commands[JO_VDP1_DMA_END_COMMAND].ctrl = JO_VDP1_CMD_END;
     JO_SHARED(__jo_vdp1_next_table) = JO_VDP1_TABLE_B_OFFSET;
     JO_SHARED(__jo_vdp1_pending_table) = 0;
     JO_SHARED(__jo_vdp1_flip_field) = 0;
@@ -552,12 +586,14 @@ void                                    __jo_vdp1_init(void)
         __jo_vdp1_windows[i].center_x = __jo_screen.width_2;
         __jo_vdp1_windows[i].center_y = __jo_screen.height_2;
         __jo_vdp1_windows[i].zlimit = JO_VDP1_NO_Z_LIMIT;
+        __jo_vdp1_set_zlimits[i] = JO_VDP1_NO_Z_LIMIT;
         __jo_vdp1_windows[i].clip_mode = 0;
         __jo_vdp1_windows[i].origin_x = 0;
         __jo_vdp1_windows[i].origin_y = 0;
         __jo_vdp1_windows[i].screen = false;
     }
     __jo_vdp1_current_window = 0;
+    __jo_vdp1_auto_zlimit = JO_VDP1_NO_Z_LIMIT;
     jo_vdp1_update_pre_clip_areas();
     __jo_vdp1_set_registers();
     JO_VDP1_PTMR = JO_VDP1_PTMR_AUTOMATIC_DRAW;
@@ -707,16 +743,12 @@ static void                             jo_vdp1_make_header(jo_vdp1_command * co
     w = window < JO_VDP1_WINDOW_COUNT ? &frame->windows[window] : &frame->window_change_state[window - JO_VDP1_WINDOW_COUNT];
     // (the window itself: a window changed during the frame is its state before the change)
     id = window < JO_VDP1_WINDOW_COUNT ? window : frame->window_change_window[window - JO_VDP1_WINDOW_COUNT];
-    jo_memset(c, 0, JO_VDP1_HEADER_COMMANDS * sizeof(jo_vdp1_command));
-    c[0].ctrl = JO_VDP1_CMD_SYSTEM_CLIP;
     c[0].xc = jo_vdp1_window_clip_right(id, frame->system_clip_right);
     c[0].yc = jo_vdp1_window_clip_bottom(id, frame->system_clip_bottom);
-    c[1].ctrl = JO_VDP1_CMD_USER_CLIP;
     c[1].xa = w->left;
     c[1].ya = w->top;
     c[1].xc = w->right;
     c[1].yc = w->bottom;
-    c[2].ctrl = JO_VDP1_CMD_LOCAL_COORD;
     // (a clipped window: its commands are relative to its top left corner; the clipping stays in screen coordinates)
     c[2].xa = w->origin_x;
     c[2].ya = w->origin_y;
@@ -734,9 +766,6 @@ static void                             jo_vdp1_make_clear(jo_vdp1_command * con
     // (sent after the header of the window 0: relative to its local coordinates, the top left corner of a clipped window)
     ox = frame->windows[0].origin_x;
     oy = frame->windows[0].origin_y;
-    jo_memset(c, 0, sizeof(*c));
-    c->ctrl = JO_VDP1_CMD_POLYGON;
-    c->pmod = JO_VDP1_CLEAR_POLYGON_MODE;
     c->xa = (short)-ox;
     c->ya = (short)-oy;
     c->xb = (short)(frame->system_clip_right - ox);
@@ -759,19 +788,19 @@ static void                             jo_vdp1_make_clear(jo_vdp1_command * con
  */
 extern void                             __jo_vdp1_radix_count(const unsigned short *keys, const unsigned short *end, unsigned short *low,
                                                               unsigned short *high);
-/** @brief First pass of the sort: out[low[key & 255]++] = index of the key
- *  @param keys First key
- *  @param end End of the keys (at least one key)
- *  @param low Positions of the low bytes (prefix sums)
+/** @brief Stable pass over one byte of each key in submission order
+ *  @param keys Selected byte of the first key
+ *  @param end End of the selected bytes, at a stride of two (at least one key)
+ *  @param buckets Byte offsets of the buckets
  *  @param out Command indexes (output)
  */
-extern void                             __jo_vdp1_radix_scatter_low(const unsigned short *keys, const unsigned short *end, unsigned short *low,
-                                                                    unsigned short *out);
+extern void                             __jo_vdp1_radix_scatter_byte(const unsigned char *keys, const unsigned char *end,
+                                                                     unsigned short *buckets, unsigned short *out);
 /** @brief Second pass of the sort: out[high[keys[i] >> 8]++] = i for each index i of the first pass
  *  @param keys Keys
  *  @param in Command indexes of the first pass
  *  @param end End of the indexes (at least one)
- *  @param high Positions of the high bytes (prefix sums)
+ *  @param high Byte offsets of the high-byte buckets
  *  @param out Command indexes (output)
  */
 extern void                             __jo_vdp1_radix_scatter_high(const unsigned short *keys, const unsigned short *in, const unsigned short *end,
@@ -781,16 +810,15 @@ __asm__(
 "    .align 2\n"
 "    .global ___jo_vdp1_radix_count\n"
 "___jo_vdp1_radix_count:\n"
-"1:  mov.w @r4+, r0\n"
-"    extu.w r0, r1\n"
-"    extu.b r0, r0\n"
+"1:  mov.w @r4+, r1\n"
+"    extu.b r1, r0\n"
 "    add r0, r0\n"
 "    mov.w @(r0, r6), r2\n"
 "    add #1, r2\n"
 "    mov.w r2, @(r0, r6)\n"
-"    shlr8 r1\n"
-"    add r1, r1\n"
-"    mov r1, r0\n"
+"    extu.w r1, r0\n"
+"    shlr8 r0\n"
+"    add r0, r0\n"
 "    mov.w @(r0, r7), r2\n"
 "    add #1, r2\n"
 "    cmp/hs r5, r4\n"
@@ -799,42 +827,38 @@ __asm__(
 "    rts\n"
 "    nop\n"
 "    .align 2\n"
-"    .global ___jo_vdp1_radix_scatter_low\n"
-"___jo_vdp1_radix_scatter_low:\n"
-"    mov r4, r3\n"                      /* first key: the index is (key pointer - keys) / 2 */
-"1:  mov r4, r1\n"
-"    mov.w @r4+, r0\n"
-"    sub r3, r1\n"
+"    .global ___jo_vdp1_radix_scatter_byte\n"
+"___jo_vdp1_radix_scatter_byte:\n"
+"    mov #0, r3\n"                      /* command index */
+"    add #-2, r7\n"                    /* the updated bucket offset is used with a biased base */
+"1:  mov.b @r4, r0\n"
+"    add #2, r4\n"
 "    extu.b r0, r0\n"
 "    add r0, r0\n"
 "    mov.w @(r0, r6), r2\n"
-"    shlr r1\n"
-"    add #1, r2\n"
+"    add #2, r2\n"
 "    mov.w r2, @(r0, r6)\n"
-"    add #-1, r2\n"
-"    add r2, r2\n"
 "    mov r2, r0\n"
+"    mov.w r3, @(r0, r7)\n"
 "    cmp/hs r5, r4\n"
 "    bf.s 1b\n"
-"    mov.w r1, @(r0, r7)\n"
+"    add #1, r3\n"
 "    rts\n"
 "    nop\n"
 "    .align 2\n"
 "    .global ___jo_vdp1_radix_scatter_high\n"
 "___jo_vdp1_radix_scatter_high:\n"
 "    mov.l @r15, r3\n"                  /* out (5th argument) */
+"    add #-2, r3\n"
 "1:  mov.w @r5+, r0\n"
-"    extu.w r0, r1\n"
+"    mov r0, r1\n"                      /* indexes are below 32768 */
 "    add r0, r0\n"
-"    mov.w @(r0, r4), r0\n"
-"    extu.w r0, r0\n"
-"    shlr8 r0\n"
+"    mov.b @(r0, r4), r0\n"              /* SH-2 big endian: high byte */
+"    extu.b r0, r0\n"
 "    add r0, r0\n"
 "    mov.w @(r0, r7), r2\n"
-"    add #1, r2\n"
+"    add #2, r2\n"
 "    mov.w r2, @(r0, r7)\n"
-"    add #-1, r2\n"
-"    add r2, r2\n"
 "    mov r2, r0\n"
 "    cmp/hs r6, r5\n"
 "    bf.s 1b\n"
@@ -843,9 +867,48 @@ __asm__(
 "    nop\n"
 );
 
+/** @brief Check an aligned, nonempty array for equal entries, two at a time. */
+static bool                             jo_vdp1_all_equal(const unsigned short * const values, const unsigned int count)
+{
+    const jo_vdp1_word                  *p;
+    const jo_vdp1_word                  *end;
+    unsigned int                        pair;
+
+    pair = (unsigned int)values[0] * 0x10001u;
+    p = (const jo_vdp1_word *)values;
+    end = p + JO_DIV_BY_2(count);
+    for (; p < end; ++p)
+        if (*p != pair)
+            return (false);
+    return ((count & 1) == 0 || values[count - 1] == values[0]);
+}
+
+/** @brief Replace the nonempty bucket counts by their starting byte offset, in descending bucket order. */
+static void                             jo_vdp1_radix_prefix(unsigned short * const buckets)
+{
+    jo_vdp1_word                        *pair;
+    unsigned int                        sum;
+    unsigned int                        tmp;
+
+    // Empty buckets are never read by the scatter pass.
+    pair = (jo_vdp1_word *)buckets + JO_DIV_BY_2(JO_VDP1_RADIX);
+    for (JO_ZERO(sum); pair > (jo_vdp1_word *)buckets;)
+    {
+        const unsigned int                  counts = *--pair;
+
+        if (counts == 0)
+            continue;
+        // The higher bucket is the low half of the SH-2 word and comes first.
+        tmp = sum + JO_MULT_BY_2(counts & 0xFFFF);
+        *pair = (tmp << 16) | sum;
+        sum = tmp + JO_MULT_BY_2(counts >> 16);
+    }
+}
+
 /** @brief Sort the commands of a frame by depth (2 passes radix sort, stable)
  *  @param frame Frame
- *  @return Command indexes from the farthest to the nearest (same depth: submission order)
+ *  @return Command indexes from the farthest to the nearest (same depth: submission order),
+ *          or JO_NULL for a contiguous batch at one depth in one window
  *  @remarks A pass is skipped when all the keys have the same byte (for instance the high byte in 2D)
  */
 static unsigned short                   *jo_vdp1_radix_sort(const jo_vdp1_frame * const frame)
@@ -855,17 +918,43 @@ static unsigned short                   *jo_vdp1_radix_sort(const jo_vdp1_frame 
     const unsigned short                *keys;
     register unsigned int               i;
     unsigned int                        n;
-    unsigned int                        sum;
     unsigned int                        tmp;
-#ifdef JO_VDP1_SORT_IN_C
     unsigned short                      key;
-#endif
     unsigned short                      *order;
+#ifndef JO_VDP1_SORT_IN_C
+    const unsigned char                 *key_bytes = (const unsigned char *)&frame->keys;
+#endif
 
-    low = __jo_vdp1_radix_low;
-    high = __jo_vdp1_radix_high;
     keys = frame->keys;
     n = frame->count;
+    order = __jo_vdp1_sort_a;
+    // Small frames cost less to sort directly than to clear and scan the radix tables.
+    if (n <= JO_VDP1_INSERTION_SORT_LIMIT)
+    {
+        for (JO_ZERO(i); i < n; ++i)
+        {
+            key = keys[i];
+            tmp = i;
+            while (tmp > 0 && keys[order[tmp - 1]] < key)
+            {
+                order[tmp] = order[tmp - 1];
+                --tmp;
+            }
+            order[tmp] = (unsigned short)i;
+        }
+        return (order);
+    }
+    // At one depth the submission order is already the stable result.
+    if (jo_vdp1_all_equal(keys, n))
+    {
+        if (jo_vdp1_all_equal(frame->window, n))
+            return (JO_NULL);
+        for (JO_ZERO(i); i < n; ++i)
+            order[i] = (unsigned short)i;
+        return (order);
+    }
+    low = __jo_vdp1_radix_low;
+    high = __jo_vdp1_radix_high;
     jo_memset(low, 0, sizeof(__jo_vdp1_radix_low));
     jo_memset(high, 0, sizeof(__jo_vdp1_radix_high));
 #ifdef JO_VDP1_SORT_IN_C
@@ -876,43 +965,50 @@ static unsigned short                   *jo_vdp1_radix_sort(const jo_vdp1_frame 
         ++high[JO_DIV_BY_256(key)];
     }
 #else
-    if (n > 0)
-        __jo_vdp1_radix_count(keys, keys + n, low, high);
+    __jo_vdp1_radix_count(keys, keys + n, low, high);
 #endif
-    // Low byte (buckets in descending order: the farthest first)
-    order = __jo_vdp1_sort_a;
-    if (n > 0 && low[keys[0] & (JO_VDP1_RADIX - 1)] == n)
+    // When the low byte is constant, scatter the high byte directly from submission order.
+    if (low[keys[0] & (JO_VDP1_RADIX - 1)] == n)
     {
-        for (JO_ZERO(i); i < n; ++i)
-            __jo_vdp1_sort_a[i] = i;
-    }
-    else
-    {
-        for (i = JO_VDP1_RADIX, JO_ZERO(sum); i-- > 0;)
-        {
-            tmp = low[i];
-            low[i] = (unsigned short)sum;
-            sum += tmp;
-        }
+        jo_vdp1_radix_prefix(high);
 #ifdef JO_VDP1_SORT_IN_C
         for (JO_ZERO(i); i < n; ++i)
-            __jo_vdp1_sort_a[low[keys[i] & (JO_VDP1_RADIX - 1)]++] = i;
+        {
+            unsigned short * const bucket = &high[JO_DIV_BY_256(keys[i])];
+
+            order[JO_DIV_BY_2(*bucket)] = (unsigned short)i;
+            *bucket += 2;
+        }
 #else
-        __jo_vdp1_radix_scatter_low(keys, keys + n, low, __jo_vdp1_sort_a);
+        __jo_vdp1_radix_scatter_byte(key_bytes, key_bytes + 2 * n, high, order);
 #endif
-    }
-    // High byte
-    if (n > 0 && high[JO_DIV_BY_256(keys[0])] == n)
         return (order);
-    for (i = JO_VDP1_RADIX, JO_ZERO(sum); i-- > 0;)
-    {
-        tmp = high[i];
-        high[i] = (unsigned short)sum;
-        sum += tmp;
     }
+    // Low byte (buckets in descending order: the farthest first)
+    jo_vdp1_radix_prefix(low);
 #ifdef JO_VDP1_SORT_IN_C
     for (JO_ZERO(i); i < n; ++i)
-        __jo_vdp1_sort_b[high[JO_DIV_BY_256(keys[__jo_vdp1_sort_a[i]])]++] = __jo_vdp1_sort_a[i];
+    {
+        unsigned short * const bucket = &low[keys[i] & (JO_VDP1_RADIX - 1)];
+
+        order[JO_DIV_BY_2(*bucket)] = (unsigned short)i;
+        *bucket += 2;
+    }
+#else
+    __jo_vdp1_radix_scatter_byte(key_bytes + 1, key_bytes + 2 * n + 1, low, order);
+#endif
+    // High byte
+    if (high[JO_DIV_BY_256(keys[0])] == n)
+        return (order);
+    jo_vdp1_radix_prefix(high);
+#ifdef JO_VDP1_SORT_IN_C
+    for (JO_ZERO(i); i < n; ++i)
+    {
+        unsigned short * const bucket = &high[JO_DIV_BY_256(keys[__jo_vdp1_sort_a[i]])];
+
+        __jo_vdp1_sort_b[JO_DIV_BY_2(*bucket)] = __jo_vdp1_sort_a[i];
+        *bucket += 2;
+    }
 #else
     __jo_vdp1_radix_scatter_high(keys, __jo_vdp1_sort_a, __jo_vdp1_sort_a + n, high, __jo_vdp1_sort_b);
 #endif
@@ -925,16 +1021,18 @@ static unsigned short                   *jo_vdp1_radix_sort(const jo_vdp1_frame 
  *  @param frame Frame
  *  @param order The sorted commands (see jo_vdp1_radix_sort())
  *  @param windows Output: the windows of the commands (one run of commands each, one header)
- *  @return The grouped commands (__jo_vdp1_sort_a: the sort does not use it any more)
+ *  @return The original order for at most one window, otherwise the grouped commands in the other sort buffer
  */
-static unsigned short                   *jo_vdp1_group_windows(const jo_vdp1_frame * const frame, const unsigned short * const order,
+static unsigned short                   *jo_vdp1_group_windows(const jo_vdp1_frame * const frame, unsigned short * const order,
                                                                unsigned int * const windows)
 {
     unsigned int                        first[JO_VDP1_HEADER_SLOTS];
     unsigned int                        sum;
     register unsigned int               i;
     unsigned int                        n;
+    unsigned short                      *result;
 
+    result = order == __jo_vdp1_sort_a ? __jo_vdp1_sort_b : __jo_vdp1_sort_a;
     n = frame->count;
     for (JO_ZERO(i); i < JO_VDP1_HEADER_SLOTS; ++i)
         JO_ZERO(first[i]);
@@ -949,10 +1047,12 @@ static unsigned short                   *jo_vdp1_group_windows(const jo_vdp1_fra
         first[i] = sum;
         sum += n;
     }
+    if (*windows <= 1)
+        return (order);
     n = frame->count;
     for (JO_ZERO(i); i < n; ++i)
-        __jo_vdp1_sort_a[first[frame->window[order[i]]]++] = order[i];
-    return (__jo_vdp1_sort_a);
+        result[first[frame->window[order[i]]]++] = order[i];
+    return (result);
 }
 
 /** @brief The command is in the off screen window (JO_VDP1_OFF_SCREEN_WINDOW, or its state before a change in the frame,
@@ -975,24 +1075,38 @@ static  __jo_force_inline bool          jo_vdp1_is_off_screen_window(const jo_vd
  *  far walls of the rooms seen through the doors
  *  @param frame Frame
  *  @param order The sorted commands (see jo_vdp1_radix_sort(): __jo_vdp1_sort_a or __jo_vdp1_sort_b)
- *  @return The commands with the off screen window last (the other buffer of the sort)
+ *  @return The commands with the off screen window last, in either sort buffer
  */
-static unsigned short                   *jo_vdp1_off_screen_window_last(const jo_vdp1_frame * const frame, const unsigned short * const order)
+static unsigned short                   *jo_vdp1_off_screen_window_last(const jo_vdp1_frame * const frame, unsigned short * const order)
 {
     unsigned short                      *result;
     register unsigned int               i;
-    unsigned int                        k;
+    unsigned int                        screen;
+    unsigned int                        off_screen;
+    unsigned short                      command;
     unsigned int                        n;
 
     result = order == __jo_vdp1_sort_a ? __jo_vdp1_sort_b : __jo_vdp1_sort_a;
     n = frame->count;
-    JO_ZERO(k);
+    JO_ZERO(screen);
+    off_screen = n;
     for (JO_ZERO(i); i < n; ++i)
-        if (!jo_vdp1_is_off_screen_window(frame, frame->window[order[i]]))
-            result[k++] = order[i];
-    for (JO_ZERO(i); i < n; ++i)
-        if (jo_vdp1_is_off_screen_window(frame, frame->window[order[i]]))
-            result[k++] = order[i];
+    {
+        command = order[i];
+        if (jo_vdp1_is_off_screen_window(frame, frame->window[command]))
+            result[--off_screen] = command;
+        else
+            result[screen++] = command;
+    }
+    if (screen == 0 || off_screen == n)
+        return (order);
+    // The off-screen group was written backward. Restore its original depth and submission order.
+    for (i = off_screen, n = n - 1; i < n; ++i, --n)
+    {
+        command = result[i];
+        result[i] = result[n];
+        result[n] = command;
+    }
     return (result);
 }
 
@@ -1050,7 +1164,7 @@ typedef struct
  */
 extern void                             __jo_vdp1_build_dma(const unsigned short *order, const unsigned short *end, jo_vdp1_dma_build * const b);
 
-/* DMA_ENTRY: transfer of r1 (source) for r2 bytes at the offset r13: merged with the last entry when the source follows it */
+/* DMA_ENTRY: transfer r2 bytes from r1 to r13, merging consecutive sources. */
 __asm__(
 "    .macro DMA_ENTRY\n"
 "    cmp/eq r1, r11\n"
@@ -1063,9 +1177,7 @@ __asm__(
 "    mov.l r12, @r10\n"
 "3:  add #12, r10\n"
 "    mov r2, r12\n"
-"    mov.l @(40, r6), r0\n"
-"    add r13, r0\n"
-"    mov.l r0, @(4, r10)\n"
+"    mov.l r13, @(4, r10)\n"
 "    mov.l r1, @(8, r10)\n"
 "    mov r1, r11\n"
 "    add r2, r11\n"
@@ -1083,12 +1195,16 @@ __asm__(
 "    mov.l r13, @-r15\n"
 "    mov.l r14, @-r15\n"
 "    mov.l r5, @(44, r6)\n"
-"    mov.l @(0, r6), r7\n"                /* keys */
+"    mov.l @(40, r6), r0\n"               /* VRAM base */
+"    mov.l @(20, r6), r7\n"
+"    add r0, r7\n"
+"    add #-32, r7\n"                     /* last allowed command address */
 "    mov.l @(4, r6), r8\n"                /* windows */
 "    mov.l @(8, r6), r9\n"                /* commands */
 "    mov.l @(32, r6), r10\n"              /* last entry */
 "    mov.l @(36, r6), r12\n"              /* its byte count */
-"    mov.l @(16, r6), r13\n"              /* offset */
+"    mov.l @(16, r6), r13\n"
+"    add r0, r13\n"                      /* destination address */
 "    mov.l @(24, r6), r14\n"              /* current window */
 "    mov #-1, r3\n"                       /* key of the commands dropped (the table is full), -1: none */
 "    mov #-1, r11\n"                      /* end of the source of the last entry (-1: none, it isn't merged) */
@@ -1097,32 +1213,28 @@ __asm__(
 "    mov.l @(8, r10), r11\n"
 "    add r12, r11\n"
 "5:  mov.w @r4+, r0\n"                   /* command index */
-"    extu.w r0, r0\n"
 "    cmp/pz r3\n"                         /* (the key is read only after a drop: a random read less a command) */
 "    bf.s 4f\n"
 "    add r0, r0\n"
-"    mov.w @(r0, r7), r1\n"
+"    mov.l @(0, r6), r2\n"                /* keys */
+"    mov.w @(r0, r2), r1\n"
 "    extu.w r1, r1\n"
 "    cmp/eq r1, r3\n"                     /* the other commands of the depth dropped */
 "    bt 9f\n"
 "    mov #-1, r3\n"
 "4:  mov.w @(r0, r8), r2\n"               /* window */
-"    extu.w r2, r2\n"
 "    cmp/eq r2, r14\n"
 "    bt 6f\n"
      /* the window changes: its header (room for the header and one command) */
 "    mov r13, r5\n"
-"    add #127, r5\n"
-"    add #1, r5\n"
-"    mov.l @(20, r6), r3\n"
-"    cmp/hi r3, r5\n"
-"    bf.s 7f\n"
-"    mov #-1, r3\n"
-"    mov.w @(r0, r7), r3\n"              /* (dropped: its key) */
+"    add #96, r5\n"
+"    cmp/hi r7, r5\n"
+"    bf 7f\n"
+"    mov.l @(0, r6), r2\n"
+"    mov.w @(r0, r2), r3\n"              /* (dropped: its key) */
 "    bra 9f\n"
 "    extu.w r3, r3\n"
 "7:  mov r2, r14\n"
-"    mov.l r14, @(24, r6)\n"
 "    mov r0, r5\n"                        /* (index x 2 saved) */
 "    mov r2, r1\n"                        /* header: headers + window x 96 */
 "    shll2 r1\n"
@@ -1137,12 +1249,10 @@ __asm__(
 "    DMA_ENTRY\n"
 "    mov r5, r0\n"
      /* the command (room for it) */
-"6:  mov r13, r5\n"
-"    add #32, r5\n"
-"    mov.l @(20, r6), r2\n"
-"    cmp/hi r2, r5\n"
+"6:  cmp/hi r7, r13\n"
 "    bf 8f\n"
-"    mov.w @(r0, r7), r3\n"              /* (dropped: its key) */
+"    mov.l @(0, r6), r2\n"
+"    mov.w @(r0, r2), r3\n"              /* (dropped: its key) */
 "    bra 9f\n"
 "    extu.w r3, r3\n"
 "8:  shll2 r0\n"                         /* commands + index x 32 */
@@ -1154,7 +1264,10 @@ __asm__(
 "9:  mov.l @(44, r6), r2\n"
 "    cmp/hs r2, r4\n"
 "    bf 5b\n"
+"    mov.l @(40, r6), r0\n"
+"    sub r0, r13\n"
 "    mov.l r13, @(16, r6)\n"
+"    mov.l r14, @(24, r6)\n"
 "    mov.l r10, @(32, r6)\n"
 "    mov.l r12, @(36, r6)\n"
 "    mov.l @r15+, r14\n"
@@ -1173,27 +1286,6 @@ __asm__(
 static  __jo_force_inline bool          jo_vdp1_dma_busy(void)
 {
     return ((JO_SCU_DMA_STATUS & JO_SCU_DMA_STATUS_BUSY(JO_VDP1_SCU_DMA_LEVEL)) != 0);
-}
-
-/** @brief Check if all the commands of a frame are in the same window
- *  @param frame Frame (at least one command)
- *  @remarks In the order of the array, 2 windows a read (the array starts on 4 bytes, see jo_vdp1_frame)
- */
-static bool                             jo_vdp1_one_window(const jo_vdp1_frame * const frame)
-{
-    const jo_vdp1_word                  *w;
-    const jo_vdp1_word                  *end;
-    unsigned int                        pair;
-
-    // (the first window in both halves of a word)
-    pair = (unsigned int)frame->window[0] * 0x10001u;
-    w = (const jo_vdp1_word *)frame->window;
-    end = w + JO_DIV_BY_2(frame->count);
-    for (; w < end; ++w)
-        if (*w != pair)
-            return (false);
-    // (an odd count: the last one alone)
-    return ((frame->count & 1) == 0 || frame->window[frame->count - 1] == frame->window[0]);
 }
 
 /** @brief The first command that fits in the table with the headers of its window changes (the commands sorted far to
@@ -1217,7 +1309,7 @@ static unsigned int                     jo_vdp1_first_fitting(const jo_vdp1_fram
     // random, about 16 cycles a command: 0.6 ms of the CPU in a frame of 600 to 1000 commands; the check of one window,
     // in the order of the array, about 2, Mednafen)
     if (windows != 0 ? n + JO_VDP1_HEADER_COMMANDS * windows <= room :
-                       n + JO_VDP1_HEADER_COMMANDS <= room && jo_vdp1_one_window(frame))
+                       n + JO_VDP1_HEADER_COMMANDS <= room && jo_vdp1_all_equal(frame->window, frame->count))
         return (0);
     // From the nearest: each command, and the header of each run of commands of a window
     previous = frame->window[order[n - 1]];
@@ -1283,9 +1375,9 @@ static void                             jo_vdp1_send_frame(void *argument)
                 ((jo_vdp1_frame *)frame)->window[j] = (unsigned short)(JO_VDP1_WINDOW_COUNT + i);
     order = jo_vdp1_radix_sort(frame);
     JO_ZERO(windows);
-    if (frame->windows_apart)
+    if (order != JO_NULL && frame->windows_apart)
         order = jo_vdp1_group_windows(frame, order, &windows);
-    else if (frame->off_screen_apart)
+    else if (order != JO_NULL && frame->off_screen_apart)
         order = jo_vdp1_off_screen_window_last(frame, order);
     jo_profile_end(JO_PROFILE_VDP1_SORT);
     jo_profile_count(JO_PROFILE_VDP1_COMMANDS, n);
@@ -1314,11 +1406,9 @@ static void                             jo_vdp1_send_frame(void *argument)
     JO_ZERO(entries);
     // Keep room for the end command
     limit = ((table == JO_VDP1_TABLE_A_OFFSET) ? JO_VDP1_TABLE_B_OFFSET : JO_VDP1_TEXTURE_DEF_BASE_ADDRESS) - sizeof(jo_vdp1_command);
-    // Headers of the windows and end command
+    // Update the coordinates in the window headers.
     for (window = 0; window < JO_VDP1_WINDOW_COUNT + (int)frame->window_change_count; ++window)
         jo_vdp1_make_header(&__jo_vdp1_dma_commands[window * JO_VDP1_HEADER_COMMANDS], frame, window);
-    jo_memset(&__jo_vdp1_dma_commands[JO_VDP1_DMA_END_COMMAND], 0, sizeof(jo_vdp1_command));
-    __jo_vdp1_dma_commands[JO_VDP1_DMA_END_COMMAND].ctrl = JO_VDP1_CMD_END;
     current_window = -1;
     skip = false;
     JO_ZERO(skip_key);
@@ -1340,10 +1430,31 @@ static void                             jo_vdp1_send_frame(void *argument)
         jo_vdp1_dma_add(dma, &entries, &__jo_vdp1_dma_commands[JO_VDP1_DMA_CLEAR_COMMAND], offset, sizeof(jo_vdp1_command));
         offset += sizeof(jo_vdp1_command);
     }
-    // A window change costs JO_VDP1_HEADER_COMMANDS commands in the table, jo_vdp1_command_max() keeps room for 2: when
-    // the commands of the windows are mixed by depth (a room seen through a door, drawn in its clipped window, around
-    // the camera standing in the door), the table could overflow, and the nearest commands (the weapon, the HUD) would
-    // be the ones dropped. The farthest ones are dropped instead (counted only when the frame could overflow)
+    // At one depth and in one window the source commands are already contiguous in display order.
+    if (order == JO_NULL)
+    {
+        const unsigned int                  bytes = n * sizeof(jo_vdp1_command);
+        const int                           first_window = frame->window[0];
+        const unsigned int                  header = current_window == first_window ? 0 : JO_VDP1_HEADER_COMMANDS * sizeof(jo_vdp1_command);
+
+        if (header + bytes <= limit - offset)
+        {
+            if (header != 0)
+                jo_vdp1_dma_add(dma, &entries, &__jo_vdp1_dma_commands[first_window * JO_VDP1_HEADER_COMMANDS], offset, header);
+            offset += header;
+            jo_vdp1_dma_add(dma, &entries, frame->commands, offset, bytes);
+            offset += bytes;
+            current_window = first_window;
+            JO_ZERO(n);
+        }
+        else
+        {
+            order = __jo_vdp1_sort_a;
+            for (JO_ZERO(i); i < n; ++i)
+                order[i] = (unsigned short)i;
+        }
+    }
+    // Drop the farthest commands first if the commands and interleaved window headers could overflow the table.
     if (n > 0 && n * (JO_VDP1_HEADER_COMMANDS + 1) > (limit - offset) / sizeof(jo_vdp1_command))
     {
         j = jo_vdp1_first_fitting(frame, order, n, (limit - offset) / sizeof(jo_vdp1_command), windows);
@@ -1451,6 +1562,63 @@ static void                             jo_vdp1_send_frame(void *argument)
 #endif
 }
 
+/** @brief The depth limit of a window: the one of the game, or the automatic one when it is shorter (not the off-screen window)
+ *  @param window Window
+ *  @param z Depth limit set by the game
+ */
+static  __jo_force_inline jo_fixed      jo_vdp1_window_zlimit(const int window, const jo_fixed z)
+{
+    return (window == JO_VDP1_OFF_SCREEN_WINDOW ? z : JO_MIN(z, __jo_vdp1_auto_zlimit));
+}
+
+/** @brief The automatic depth limit after a frame (see jo_3d_set_auto_depth_limit()), given to the windows for the next frame
+ *  @param count Commands of the frame
+ */
+static void                             jo_vdp1_update_auto_zlimit(const int count)
+{
+    const jo_fixed                      range = __jo_vdp1_auto_zlimit_max - __jo_vdp1_auto_zlimit_min;
+    const int                           max = jo_vdp1_command_max();
+    int                                 i;
+
+    if (__jo_vdp1_auto_zlimit == JO_VDP1_NO_Z_LIMIT)
+        return;
+    if (__jo_core_late_frames != __jo_vdp1_auto_zlimit_late || count > max - (int)((unsigned int)max >> JO_VDP1_AUTO_ZLIMIT_HIGH_SHIFT))
+    {
+        __jo_vdp1_auto_zlimit = JO_MAX(__jo_vdp1_auto_zlimit_min, __jo_vdp1_auto_zlimit - JO_MAX((jo_fixed)((unsigned int)range >> JO_VDP1_AUTO_ZLIMIT_DOWN_SHIFT), JO_FIXED_1));
+        __jo_vdp1_auto_zlimit_hold = JO_VDP1_AUTO_ZLIMIT_HOLD_FRAMES;
+    }
+    else if (__jo_vdp1_auto_zlimit_hold > 0)
+        --__jo_vdp1_auto_zlimit_hold;
+    else if (count < max - (int)((unsigned int)max >> JO_VDP1_AUTO_ZLIMIT_LOW_SHIFT))
+        __jo_vdp1_auto_zlimit = JO_MIN(__jo_vdp1_auto_zlimit_max, __jo_vdp1_auto_zlimit + JO_MAX((jo_fixed)((unsigned int)range >> JO_VDP1_AUTO_ZLIMIT_UP_SHIFT), 1));
+    __jo_vdp1_auto_zlimit_late = __jo_core_late_frames;
+    for (JO_ZERO(i); i < JO_VDP1_WINDOW_COUNT; ++i)
+        __jo_vdp1_windows[i].zlimit = jo_vdp1_window_zlimit(i, __jo_vdp1_set_zlimits[i]);
+}
+
+void                                    jo_3d_set_auto_depth_limit(const int min, const int max)
+{
+    int                                 i;
+
+    if (max <= 0 || max >= 0x7fff)
+        __jo_vdp1_auto_zlimit = JO_VDP1_NO_Z_LIMIT;
+    else
+    {
+        __jo_vdp1_auto_zlimit_max = JO_INT_TO_FIXED((jo_fixed)max);
+        __jo_vdp1_auto_zlimit_min = JO_INT_TO_FIXED((jo_fixed)JO_MIN(JO_MAX(min, 1), max));
+        __jo_vdp1_auto_zlimit = __jo_vdp1_auto_zlimit_max;
+        JO_ZERO(__jo_vdp1_auto_zlimit_hold);
+        __jo_vdp1_auto_zlimit_late = __jo_core_late_frames;
+    }
+    for (JO_ZERO(i); i < JO_VDP1_WINDOW_COUNT; ++i)
+        __jo_vdp1_windows[i].zlimit = jo_vdp1_window_zlimit(i, __jo_vdp1_set_zlimits[i]);
+}
+
+int                                     jo_3d_get_auto_depth_limit(void)
+{
+    return (__jo_vdp1_auto_zlimit == JO_VDP1_NO_Z_LIMIT ? -1 : JO_FIXED_TO_INT(__jo_vdp1_auto_zlimit));
+}
+
 void                                    __jo_vdp1_frame_start(void)
 {
     JO_SHARED(__jo_vdp1_frame_field) = JO_SHARED(__jo_vdp1_vblank_fields);
@@ -1487,6 +1655,7 @@ void                                    __jo_vdp1_end_frame(void)
     frame->windows_apart = __jo_vdp1_windows_apart;
     frame->off_screen_apart = __jo_vdp1_off_screen_window_only;
     __jo_vdp1_last_count = frame->count;
+    jo_vdp1_update_auto_zlimit(frame->count);
     // The pace of the images (see JO_VDP1_PACED): the table is sent in the last field of the frame at the earliest, the
     // VDP1 takes it at the VBLANK that starts the next frame (the master CPU waits for that VBLANK anyway)
     // (at 60 frames per second there is no field to wait for)
@@ -1815,10 +1984,10 @@ static __attribute__((noinline)) void   jo_vdp1_write_rotated_sprite(jo_vdp1_com
     jo_vdp1_command_word                *words;
     jo_fixed                            s;
     jo_fixed                            c;
-    jo_fixed                            lx0;
-    jo_fixed                            ly0;
-    jo_fixed                            lx1;
-    jo_fixed                            ly1;
+    int                                 lx0;
+    int                                 ly0;
+    int                                 lx1;
+    int                                 ly1;
     jo_fixed                            ox;
     jo_fixed                            oy;
     unsigned int                        area;
@@ -1828,23 +1997,18 @@ static __attribute__((noinline)) void   jo_vdp1_write_rotated_sprite(jo_vdp1_com
     unsigned int                        p3;
 
     words = JO_VDP1_COMMAND_WORDS(cmd);
-    s = jo_sin_angle(angle);
-    c = jo_cos_angle(angle);
-    // Rotation around the integer part of the center
+    jo_sincos_angle(angle, &s, &c);
+    // Rotation around the integer part of the center.
     ox = cx & ~JO_FIXED_DECIMAL_MASK;
     oy = cy & ~JO_FIXED_DECIMAL_MASK;
-    lx0 = JO_INT_TO_FIXED(-JO_DIV_BY_2(w));
-    ly0 = JO_INT_TO_FIXED(-JO_DIV_BY_2(h));
-    lx1 = lx0 + JO_INT_TO_FIXED(w);
-    ly1 = ly0 + JO_INT_TO_FIXED(h);
-    p0 = JO_VDP1_PACK(JO_FIXED_TO_INT(ox + jo_fixed_mult(lx0, c) - jo_fixed_mult(ly0, s)),
-                      JO_FIXED_TO_INT(oy + jo_fixed_mult(lx0, s) + jo_fixed_mult(ly0, c)));
-    p1 = JO_VDP1_PACK(JO_FIXED_TO_INT(ox + jo_fixed_mult(lx1, c) - jo_fixed_mult(ly0, s)),
-                      JO_FIXED_TO_INT(oy + jo_fixed_mult(lx1, s) + jo_fixed_mult(ly0, c)));
-    p2 = JO_VDP1_PACK(JO_FIXED_TO_INT(ox + jo_fixed_mult(lx1, c) - jo_fixed_mult(ly1, s)),
-                      JO_FIXED_TO_INT(oy + jo_fixed_mult(lx1, s) + jo_fixed_mult(ly1, c)));
-    p3 = JO_VDP1_PACK(JO_FIXED_TO_INT(ox + jo_fixed_mult(lx0, c) - jo_fixed_mult(ly1, s)),
-                      JO_FIXED_TO_INT(oy + jo_fixed_mult(lx0, s) + jo_fixed_mult(ly1, c)));
+    lx0 = -JO_DIV_BY_2(w);
+    ly0 = -JO_DIV_BY_2(h);
+    lx1 = lx0 + w;
+    ly1 = ly0 + h;
+    p0 = JO_VDP1_PACK(JO_FIXED_TO_INT(ox + lx0 * c - ly0 * s), JO_FIXED_TO_INT(oy + lx0 * s + ly0 * c));
+    p1 = JO_VDP1_PACK(JO_FIXED_TO_INT(ox + lx1 * c - ly0 * s), JO_FIXED_TO_INT(oy + lx1 * s + ly0 * c));
+    p2 = JO_VDP1_PACK(JO_FIXED_TO_INT(ox + lx1 * c - ly1 * s), JO_FIXED_TO_INT(oy + lx1 * s + ly1 * c));
+    p3 = JO_VDP1_PACK(JO_FIXED_TO_INT(ox + lx0 * c - ly1 * s), JO_FIXED_TO_INT(oy + lx0 * s + ly1 * c));
     area = __jo_vdp1_pre_clip_areas[__jo_vdp1_current_window];
     jo_vdp1_write_attribute(cmd, attr, JO_VDP1_CMD_DISTORTED_SPRITE, 0,
                             jo_vdp1_pre_clipping(attr->draw_mode,
@@ -1886,13 +2050,12 @@ static  __jo_force_inline jo_fixed      jo_vdp1_window_center_y(void)
 }
 
 /** @brief Perspective scale at a depth
- *  @param z Depth
+ *  @param z Depth, beyond the near clipping plane (positive: checked by jo_vdp1_is_sprite_visible() before. A test of z
+ *  here made GCC multiply the scale by 3 products, not one dmuls.l)
  *  @return projection distance / z
  */
 static  __jo_force_inline jo_fixed      jo_vdp1_perspective_scale(const jo_fixed z)
 {
-    if (z <= 0)
-        return (0);
     return (jo_fixed_div(__jo_vdp1_projection_distance, z));
 }
 
@@ -1928,10 +2091,13 @@ static __attribute__((noinline)) bool   jo_vdp1_draw_sprite(const jo_fixed cx, c
 
     texture = &__jo_sprite_def[attr->texture_id];
     // (a negative scale is rare: out of the common path)
-    if (__builtin_expect(sx < 0, 0))
-        sx = -sx;
-    if (__builtin_expect(sy < 0, 0))
-        sy = -sy;
+    if (__builtin_expect((sx | sy) < 0, 0))
+    {
+        if (sx < 0)
+            sx = -sx;
+        if (sy < 0)
+            sy = -sy;
+    }
     // Size in pixels (rounded to the nearest pixel). Without scale (the most common sprite): the size of the texture, the
     // same without the 2 products (they paid for the test of the pre-clipping)
     normal = sx == JO_FIXED_1 && sy == JO_FIXED_1;
@@ -1942,8 +2108,9 @@ static __attribute__((noinline)) bool   jo_vdp1_draw_sprite(const jo_fixed cx, c
     }
     else
     {
-        w = JO_FIXED_TO_INT(jo_fixed_mult(JO_INT_TO_FIXED(texture->width), sx) + JO_FIXED_1_DIV_2);
-        h = JO_FIXED_TO_INT(jo_fixed_mult(JO_INT_TO_FIXED(texture->height), sy) + JO_FIXED_1_DIV_2);
+        // An integer size times a Q16.16 scale already has the desired binary point.
+        w = JO_FIXED_TO_INT((jo_fixed)((unsigned int)texture->width * (unsigned int)sx + JO_FIXED_1_DIV_2));
+        h = JO_FIXED_TO_INT((jo_fixed)((unsigned int)texture->height * (unsigned int)sy + JO_FIXED_1_DIV_2));
         // A scale that leaves no pixel: nothing drawn (the VDP1 drew the corner pixel, a dot left by a sprite shrunk to 0)
         if (w <= 0 || h <= 0)
             return (true);
@@ -2006,6 +2173,7 @@ static  __jo_force_inline void          jo_vdp1_draw_sprite3D(const int sprite_i
     jo_fixed                            sx;
     jo_fixed                            sy;
     jo_fixed                            ps;
+    jo_angle                            a;
 
     // (see jo_sprite_draw_rotate(): no sprite (for instance jo_get_video_sprite() when the movie is stopped))
     if (sprite_id < 0)
@@ -2019,9 +2187,11 @@ static  __jo_force_inline void          jo_vdp1_draw_sprite3D(const int sprite_i
         return;
     if (!centered)
     {
-        x = x - __jo_screen.width_2 + JO_DIV_BY_2(__jo_sprite_def[sprite_id].width);
-        y = y - __jo_screen.height_2 + JO_DIV_BY_2(__jo_sprite_def[sprite_id].height);
+        x = x - __jo_tate_width_2() + JO_DIV_BY_2(__jo_sprite_def[sprite_id].width);
+        y = y - __jo_tate_height_2() + JO_DIV_BY_2(__jo_sprite_def[sprite_id].height);
     }
+    a = angle;
+    __jo_tate_turn_sprite(&x, &y, &a);
     __jo_sprite_attributes_of_state(&attr, sprite_id, &__jo_sprite_attributes);
     // (see __jo_vdp1_draw_sprite_hv(): the perspective scale, one division for both)
     sx = __jo_sprite_attributes.fixed_scale_x;
@@ -2034,7 +2204,7 @@ static  __jo_force_inline void          jo_vdp1_draw_sprite3D(const int sprite_i
         if (sy < 0)
             sy = jo_fixed_mult(-sy, ps);
     }
-    jo_vdp1_draw_sprite(jo_vdp1_window_center_x() + jo_int2fixed(x), jo_vdp1_window_center_y() + jo_int2fixed(y), fz, sx, sy, angle, &attr);
+    jo_vdp1_draw_sprite(jo_vdp1_window_center_x() + jo_int2fixed(x), jo_vdp1_window_center_y() + jo_int2fixed(y), fz, sx, sy, a, &attr);
 }
 
 void __attribute__((noinline))          __jo_vdp1_draw_sprite3D(const int sprite_id, const int x, const int y, const int z)
@@ -2062,13 +2232,20 @@ void __attribute__((noinline))          __jo_vdp1_draw_sprite3D2_rotated(const i
 bool                                    __jo_vdp1_draw_sprite(const jo_vdp1_sprite_position * const pos, const jo_vdp1_sprite_attribute * const attr, const jo_angle angle)
 {
     jo_fixed                            scale;
+    jo_fixed                            x;
+    jo_fixed                            y;
+    jo_angle                            a;
 
     if (!jo_vdp1_is_sprite_visible(pos->z))
         return (false);
     scale = pos->scale_x;
     if (scale < 0)
         scale = jo_fixed_mult(-scale, jo_vdp1_perspective_scale(pos->z));
-    return (jo_vdp1_draw_sprite(jo_vdp1_window_center_x() + pos->x, jo_vdp1_window_center_y() + pos->y, pos->z, scale, scale, angle, attr));
+    x = pos->x;
+    y = pos->y;
+    a = angle;
+    __jo_tate_turn_sprite(&x, &y, &a);
+    return (jo_vdp1_draw_sprite(jo_vdp1_window_center_x() + x, jo_vdp1_window_center_y() + y, pos->z, scale, scale, a, attr));
 }
 
 bool                                    __jo_vdp1_draw_sprite_hv(const jo_vdp1_sprite_position * const pos, const jo_vdp1_sprite_attribute * const attr, const jo_angle angle)
@@ -2076,6 +2253,9 @@ bool                                    __jo_vdp1_draw_sprite_hv(const jo_vdp1_s
     jo_fixed                            sx;
     jo_fixed                            sy;
     jo_fixed                            ps;
+    jo_fixed                            x;
+    jo_fixed                            y;
+    jo_angle                            a;
 
     if (!jo_vdp1_is_sprite_visible(pos->z))
         return (false);
@@ -2090,16 +2270,54 @@ bool                                    __jo_vdp1_draw_sprite_hv(const jo_vdp1_s
         if (sy < 0)
             sy = jo_fixed_mult(-sy, ps);
     }
-    return (jo_vdp1_draw_sprite(jo_vdp1_window_center_x() + pos->x, jo_vdp1_window_center_y() + pos->y, pos->z, sx, sy, angle, attr));
+    x = pos->x;
+    y = pos->y;
+    a = angle;
+    __jo_tate_turn_sprite(&x, &y, &a);
+    return (jo_vdp1_draw_sprite(jo_vdp1_window_center_x() + x, jo_vdp1_window_center_y() + y, pos->z, sx, sy, a, attr));
+}
+
+static __jo_force_inline void           jo_vdp1_write_packed_4p(jo_vdp1_command * const cmd, const jo_vdp1_sprite_attribute * const attr,
+                                                                const unsigned int p0, const unsigned int p1, const unsigned int p2, const unsigned int p3)
+{
+    jo_vdp1_command_word                *words;
+    const unsigned int                  area = __jo_vdp1_pre_clip_areas[__jo_vdp1_current_window];
+
+    jo_vdp1_write_attribute(cmd, attr, JO_VDP1_CMD_DISTORTED_SPRITE, 0,
+                            jo_vdp1_pre_clipping(attr->draw_mode,
+                                                 JO_VDP1_OUTSIDE(area, p0) | JO_VDP1_OUTSIDE(area, p1) |
+                                                 JO_VDP1_OUTSIDE(area, p2) | JO_VDP1_OUTSIDE(area, p3)));
+    words = JO_VDP1_COMMAND_WORDS(cmd);
+    words[3] = p0;
+    words[4] = p1;
+    words[5] = p2;
+    words[6] = p3;
+}
+
+void                                    __jo_vdp1_draw_color_rectangle(int left, int top, int right, int bottom, const jo_fixed z,
+                                                                        const jo_vdp1_sprite_attribute * const attr)
+{
+    jo_vdp1_command                     *cmd;
+    int                                 cx;
+    int                                 cy;
+
+    if (!jo_vdp1_is_sprite_visible(z) || (cmd = jo_vdp1_new_command(z)) == JO_NULL)
+        return;
+    cx = JO_FIXED_TO_INT(jo_vdp1_window_center_x());
+    cy = JO_FIXED_TO_INT(jo_vdp1_window_center_y());
+    // The integer corners do not change the fractional part of the window center.
+    jo_vdp1_write_packed_4p(cmd, attr,
+                           JO_VDP1_PACK((unsigned int)left + cx, (unsigned int)top + cy),
+                           JO_VDP1_PACK((unsigned int)right + cx, (unsigned int)top + cy),
+                           JO_VDP1_PACK((unsigned int)right + cx, (unsigned int)bottom + cy),
+                           JO_VDP1_PACK((unsigned int)left + cx, (unsigned int)bottom + cy));
 }
 
 bool                                    __jo_vdp1_draw_sprite_4p(const jo_pos2D_fixed * const points, const jo_fixed z, const jo_vdp1_sprite_attribute * const attr)
 {
     jo_vdp1_command                     *cmd;
-    jo_vdp1_command_word                *words;
     jo_fixed                            cx;
     jo_fixed                            cy;
-    unsigned int                        area;
     unsigned int                        p0;
     unsigned int                        p1;
     unsigned int                        p2;
@@ -2115,16 +2333,7 @@ bool                                    __jo_vdp1_draw_sprite_4p(const jo_pos2D_
     p1 = JO_VDP1_PACK(JO_FIXED_TO_INT(cx + points[1].x), JO_FIXED_TO_INT(cy + points[1].y));
     p2 = JO_VDP1_PACK(JO_FIXED_TO_INT(cx + points[2].x), JO_FIXED_TO_INT(cy + points[2].y));
     p3 = JO_VDP1_PACK(JO_FIXED_TO_INT(cx + points[3].x), JO_FIXED_TO_INT(cy + points[3].y));
-    area = __jo_vdp1_pre_clip_areas[__jo_vdp1_current_window];
-    jo_vdp1_write_attribute(cmd, attr, JO_VDP1_CMD_DISTORTED_SPRITE, 0,
-                            jo_vdp1_pre_clipping(attr->draw_mode,
-                                                 JO_VDP1_OUTSIDE(area, p0) | JO_VDP1_OUTSIDE(area, p1) |
-                                                 JO_VDP1_OUTSIDE(area, p2) | JO_VDP1_OUTSIDE(area, p3)));
-    words = JO_VDP1_COMMAND_WORDS(cmd);
-    words[3] = p0;
-    words[4] = p1;
-    words[5] = p2;
-    words[6] = p3;
+    jo_vdp1_write_packed_4p(cmd, attr, p0, p1, p2, p3);
     return (true);
 }
 
@@ -2187,7 +2396,7 @@ bool                                    __jo_vdp1_draw_sprite_3d(const jo_vdp1_s
     scale = jo_fixed_mult(scale, ps);
     return (jo_vdp1_draw_sprite(jo_vdp1_window_center_x() + jo_fixed_mult(view.x, ps),
                                 jo_vdp1_window_center_y() + jo_fixed_mult(view.y, ps),
-                                view.z, scale, scale, angle, attr));
+                                view.z, scale, scale, __jo_tate_angle(angle), attr));
 }
 
 void                                    jo_sprite_set_system_clipping_area(const unsigned int width, const unsigned int height)
@@ -2217,9 +2426,23 @@ static void                             __jo_vdp1_keep_window(void)
     frame = __jo_vdp1_frame;
     k = frame->window_change_count;
     // (no command yet, or none since the last change of this window: nothing to keep)
-    if (frame->count == 0 || k >= JO_VDP1_WINDOW_CHANGES ||
+    if (frame->count == 0 ||
         (k > 0 && frame->window_change_end[k - 1] == frame->count && frame->window_change_window[k - 1] == __jo_vdp1_current_window))
         return;
+    if (k >= JO_VDP1_WINDOW_CHANGES)
+    {
+#ifdef JO_DEBUG
+        // Reported once: the commands drawn before take the last state of the window
+        static bool                     reported = false;
+
+        if (!reported)
+        {
+            reported = true;
+            jo_core_error("Too many changes of the windows in a frame (max=%d)", JO_VDP1_WINDOW_CHANGES);
+        }
+#endif
+        return;
+    }
     frame->window_change_end[k] = frame->count;
     frame->window_change_window[k] = (unsigned short)__jo_vdp1_current_window;
     frame->window_change_state[k] = __jo_vdp1_windows[__jo_vdp1_current_window];
@@ -2239,7 +2462,8 @@ void                                    __jo_vdp1_set_window(const short left, c
     w->top = top;
     w->right = right;
     w->bottom = bottom;
-    w->zlimit = JO_INT_TO_FIXED((jo_fixed)zlimit);
+    __jo_vdp1_set_zlimits[__jo_vdp1_current_window] = JO_INT_TO_FIXED((jo_fixed)zlimit);
+    w->zlimit = jo_vdp1_window_zlimit(__jo_vdp1_current_window, __jo_vdp1_set_zlimits[__jo_vdp1_current_window]);
     w->center_x = center_x;
     w->center_y = center_y;
     // (a clipped window of windows apart: its own screen, see jo_3d_window_clip())
@@ -2251,7 +2475,8 @@ void                                    __jo_vdp1_set_window(const short left, c
 
 void                                    jo_3d_set_depth_limit(const int z)
 {
-    __jo_vdp1_windows[__jo_vdp1_current_window].zlimit = z < 0 || z >= 0x7fff ? JO_VDP1_NO_Z_LIMIT : JO_INT_TO_FIXED((jo_fixed)z);
+    __jo_vdp1_set_zlimits[__jo_vdp1_current_window] = z < 0 || z >= 0x7fff ? JO_VDP1_NO_Z_LIMIT : JO_INT_TO_FIXED((jo_fixed)z);
+    __jo_vdp1_windows[__jo_vdp1_current_window].zlimit = jo_vdp1_window_zlimit(__jo_vdp1_current_window, __jo_vdp1_set_zlimits[__jo_vdp1_current_window]);
 }
 
 void                                    __jo_vdp1_set_window_clip(const bool clip)

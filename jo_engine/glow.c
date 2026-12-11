@@ -52,6 +52,7 @@
 #include "jo/sega_saturn.h"
 #include "jo/smpc.h"
 #include "jo/core.h"
+#include "jo/tate.h"
 #include "jo/tools.h"
 #include "jo/malloc.h"
 #include "jo/colors.h"
@@ -1019,8 +1020,9 @@ static void                         jo_glow_overlaps(jo_glow_state * const state
     unsigned short                  *dst;
     unsigned short                  under;
     unsigned short                  over;
-    int                             box_a[4];
-    int                             box_b[4];
+    int                             boxes[JO_GLOW_SHOWN][4];
+    const int                       *box_a;
+    const int                       *box_b;
     int                             i;
     int                             j;
     int                             x;
@@ -1034,14 +1036,16 @@ static void                         jo_glow_overlaps(jo_glow_state * const state
     state->overlap_count = 0;
     if (state->count < 2)
         return;
+    for (i = 0; i < state->count; ++i)
+        jo_glow_core_box(&state->items[i], boxes[i]);
     for (y = 0; y < JO_GLOW_GRID_HEIGHT; ++y)
         jo_memset(__jo_glow_grid[y], 0, sizeof(__jo_glow_grid[y]));
     for (j = 1, b = state->items + 1; j < state->count && state->overlap_count < JO_GLOW_POOL; ++j, ++b)
     {
-        jo_glow_core_box(b, box_b);
+        box_b = boxes[j];
         for (i = 0, a = state->items; i < j; ++i, ++a)
         {
-            jo_glow_core_box(a, box_a);
+            box_a = boxes[i];
             x0 = JO_MAX(box_a[0], box_b[0]);
             y0 = JO_MAX(box_a[1], box_b[1]);
             x1 = JO_MIN(box_a[2], box_b[2]);
@@ -1429,7 +1433,7 @@ static void                         jo_glow_layer_draw(const short * const sx, c
             texture = __jo_glow_layer_textures[glow->shape][size];
             saved_lut = __jo_sprite_lut[texture];
             __jo_sprite_lut[texture] = (unsigned short)(((unsigned int)lut - JO_VDP1_VRAM) >> 3);
-            jo_sprite_draw_4p_fixed(texture, corners, depth[i], true);
+            __jo_sprite_draw_4p_screen(texture, corners, depth[i]);
             __jo_sprite_lut[texture] = saved_lut;
             lut += 16;
         }
@@ -1627,8 +1631,8 @@ static void                         jo_glow_test(jo_glow * const glow, const jo_
             {
                 scale = point == 1 ? JO_GLOW_LAMP_SIZE : -JO_GLOW_LAMP_SIZE;
                 scaled = dx;
-                dx -= JO_MIN(JO_MAX(dz, -16383), 16383) * scale / horizontal;
-                dz += JO_MIN(JO_MAX(scaled, -16383), 16383) * scale / horizontal;
+                dx -= jo_int_div(JO_MIN(JO_MAX(dz, -16383), 16383) * scale, horizontal);
+                dz += jo_int_div(JO_MIN(JO_MAX(scaled, -16383), 16383) * scale, horizontal);
             }
         }
         else if (point == 2)
@@ -1647,9 +1651,9 @@ static void                         jo_glow_test(jo_glow * const glow, const jo_
             seen = true;
         else
         {
-            dir.x = jo_int2fixed(dx) / scaled;
-            dir.y = jo_int2fixed(dy) / scaled;
-            dir.z = jo_int2fixed(dz) / scaled;
+            dir.x = jo_int_div(jo_int2fixed(dx), scaled);
+            dir.y = jo_int_div(jo_int2fixed(dy), scaled);
+            dir.z = jo_int_div(jo_int2fixed(dz), scaled);
             seen = !__jo_glow_hit(camera, &dir, jo_int2fixed(JO_MIN(length - JO_GLOW_LAMP_SIZE, 32767)));
         }
     }

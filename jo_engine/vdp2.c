@@ -48,6 +48,7 @@
 #include "jo/vdp2_malloc.h"
 #include "jo/list.h"
 #include "jo/3d.h"
+#include "jo/tate.h"
 #include "internal/core.h"
 #include "internal/tools.h"
 #include "internal/vdp1_command_pipeline.h"
@@ -276,6 +277,8 @@ applied atomically between two frames.
 
 /** @brief SPCTL: sprite type 3 */
 # define JO_VDP2_SPCTL_TYPE_3               (3)
+/** @brief SPCTL: sprite type 2 (1 priority bit, 3 color calculation bits: 8 blend ratios, see jo_vdp2_set_sprite_fine_blend()) */
+# define JO_VDP2_SPCTL_TYPE_2               (2)
 /** @brief SPCTL: sprite type F (8 bits frame buffer of the hi-res modes: 256 colors, priority register 0) */
 # define JO_VDP2_SPCTL_TYPE_F               (0xF)
 /** @brief SPCTL: sprite type bits */
@@ -405,10 +408,15 @@ static bool                         __jo_vdp2_frame_text = false;
  *  its count */
 # define JO_VDP2_FRAME_CELLS                (2048)
 # define JO_VDP2_FRAME_CELL_RUN             (0x8000)
-typedef struct
+typedef union
 {
-    unsigned short                  offset;         // Cell in the map
-    unsigned short                  value;          // Pattern name
+    struct
+    {
+        unsigned short              offset;         // Cell in the map
+        unsigned short              value;          // Pattern name
+    };
+    // One SH-2 word, with the offset in the high half (big endian).
+    unsigned int                    packed;
 }                                   jo_vdp2_frame_cell;
 static jo_vdp2_frame_cell           *__jo_vdp2_frame_cells = JO_NULL;
 /** @brief The next cell applied (the VBLANK) */
@@ -470,27 +478,22 @@ static  __jo_force_inline int       jo_vdp2_frame_register(const unsigned int in
  */
 static  __jo_force_inline unsigned int  jo_vdp2_frame_register_index(const int n)
 {
-    switch (n)
+    static const unsigned char registers[32] =
     {
-        case JO_VDP2_FRAME_BGON: return (JO_VDP2_REG_INDEX(JO_VDP2_BGON));
-        case JO_VDP2_FRAME_CONTROL: return (JO_VDP2_REG_INDEX(JO_VDP2_ZMCTL));
-        case JO_VDP2_FRAME_CYCLES: return (JO_VDP2_REG_INDEX(JO_VDP2_RAMCTL));
-        case JO_VDP2_FRAME_WINDOWS: return (JO_VDP2_REG_INDEX(JO_VDP2_WPSX0));
-        case JO_VDP2_FRAME_ZOOM_NBG0: return (JO_VDP2_REG_INDEX(JO_VDP2_ZMXIN0));
-        case JO_VDP2_FRAME_ZOOM_NBG1: return (JO_VDP2_REG_INDEX(JO_VDP2_ZMXIN1));
-        default: break;
-    }
-    if (n < 4)
-        return (JO_VDP2_REG_INDEX(JO_VDP2_SCXIN0) + (unsigned int)n);
-    if (n < 8)
-        return (JO_VDP2_REG_INDEX(JO_VDP2_SCXIN1) + (unsigned int)(n - 4));
-    if (n < 12)
-        return (JO_VDP2_REG_INDEX(JO_VDP2_SCXN2) + (unsigned int)(n - 8));
-    if (n >= 18)
-        return (JO_VDP2_REG_INDEX(JO_VDP2_CLOFEN) + (unsigned int)(n - 18));
-    if (n >= 14)
-        return (JO_VDP2_REG_INDEX(JO_VDP2_LSTA0U) + (unsigned int)(n - 14));
-    return (n == 12 ? JO_VDP2_REG_INDEX(JO_VDP2_KTCTL) : JO_VDP2_REG_INDEX(JO_VDP2_OVPNRB));
+        JO_VDP2_REG_INDEX(JO_VDP2_SCXIN0), JO_VDP2_REG_INDEX(JO_VDP2_SCXDN0), JO_VDP2_REG_INDEX(JO_VDP2_SCYIN0),
+        JO_VDP2_REG_INDEX(JO_VDP2_SCYDN0), JO_VDP2_REG_INDEX(JO_VDP2_SCXIN1), JO_VDP2_REG_INDEX(JO_VDP2_SCXDN1),
+        JO_VDP2_REG_INDEX(JO_VDP2_SCYIN1), JO_VDP2_REG_INDEX(JO_VDP2_SCYDN1), JO_VDP2_REG_INDEX(JO_VDP2_SCXN2),
+        JO_VDP2_REG_INDEX(JO_VDP2_SCYN2), JO_VDP2_REG_INDEX(JO_VDP2_SCXN3), JO_VDP2_REG_INDEX(JO_VDP2_SCYN3),
+        JO_VDP2_REG_INDEX(JO_VDP2_KTCTL), JO_VDP2_REG_INDEX(JO_VDP2_OVPNRB), JO_VDP2_REG_INDEX(JO_VDP2_LSTA0U),
+        JO_VDP2_REG_INDEX(JO_VDP2_LSTA0L), JO_VDP2_REG_INDEX(JO_VDP2_LSTA1U), JO_VDP2_REG_INDEX(JO_VDP2_LSTA1L),
+        JO_VDP2_REG_INDEX(JO_VDP2_CLOFEN), JO_VDP2_REG_INDEX(JO_VDP2_CLOFSL), JO_VDP2_REG_INDEX(JO_VDP2_COAR),
+        JO_VDP2_REG_INDEX(JO_VDP2_COAG), JO_VDP2_REG_INDEX(JO_VDP2_COAB), JO_VDP2_REG_INDEX(JO_VDP2_COBR),
+        JO_VDP2_REG_INDEX(JO_VDP2_COBG), JO_VDP2_REG_INDEX(JO_VDP2_COBB), JO_VDP2_REG_INDEX(JO_VDP2_BGON),
+        JO_VDP2_REG_INDEX(JO_VDP2_ZMCTL), JO_VDP2_REG_INDEX(JO_VDP2_RAMCTL), JO_VDP2_REG_INDEX(JO_VDP2_WPSX0),
+        JO_VDP2_REG_INDEX(JO_VDP2_ZMXIN0), JO_VDP2_REG_INDEX(JO_VDP2_ZMXIN1),
+    };
+
+    return (registers[n]);
 }
 
 /** @brief Registers of a bit of jo_vdp2_frame_register() (from jo_vdp2_frame_register_index())
@@ -591,6 +594,9 @@ static void                         jo_vdp2_commit(void)
     register unsigned int           w;
     register unsigned int           bits;
     register unsigned int           index;
+    const unsigned short            *src;
+    volatile unsigned short         *dst;
+    unsigned int                    value;
 
     for (JO_ZERO(w); w < (sizeof(__jo_vdp2_dirty) / sizeof(*__jo_vdp2_dirty)); ++w)
     {
@@ -598,11 +604,26 @@ static void                         jo_vdp2_commit(void)
         if (!bits)
             continue;
         JO_ZERO(__jo_vdp2_dirty[w]);
-        for (index = JO_MULT_BY_32(w); bits; ++index, bits >>= 1)
+        index = JO_MULT_BY_32(w);
+        while ((bits & 0xFF) == 0)
         {
-            if (bits & 1)
-                ((volatile unsigned short *)JO_VDP2_REG)[index] = __jo_vdp2_shadow[index];
+            bits >>= 8;
+            index += 8;
         }
+        src = __jo_vdp2_shadow + index;
+        dst = (volatile unsigned short *)JO_VDP2_REG + index;
+        // SHLR puts the current dirty bit in T and advances the mask in one instruction.
+        __asm__ volatile ("1: shlr %[bits]\n"
+                          "bf 2f\n"
+                          "mov.w @%[src], %[value]\n"
+                          "mov.w %[value], @%[dst]\n"
+                          "2: add #2, %[src]\n"
+                          "tst %[bits], %[bits]\n"
+                          "bf/s 1b\n"
+                          "add #2, %[dst]"
+                          : [bits] "+&r" (bits), [src] "+&r" (src), [dst] "+&r" (dst), [value] "=&r" (value)
+                          :
+                          : "t", "memory");
     }
 }
 
@@ -684,6 +705,8 @@ static bool                         __jo_vdp2_nbg1_native = false;
 # define JO_VDP2_BMPN_PALETTE_MASK      (0x0007)
 /** @brief Sprite type of the 640 and 704 pixels modes (see jo_vdp2_set_hires_sprite_mode()) */
 static unsigned short               __jo_vdp2_hires_sprite_type = 0xF;
+/** @brief The sprite type of the 320 and 352 pixels modes (3, or 2: see jo_vdp2_set_sprite_fine_blend()) */
+static unsigned short               __jo_vdp2_sprite_type = JO_VDP2_SPCTL_TYPE_3;
 static void                         jo_vdp2_use_nbg1_bitmap(void);
 static bool                         jo_vdp2_nbg1_bitmap_ready(void);
 static void                         jo_vdp2_display_nbg1(void);
@@ -709,18 +732,24 @@ static  __jo_force_inline jo_color  *jo_vdp2_nbg1_shown_bitmap(void)
     return (nbg1_pages[1] != JO_NULL ? nbg1_pages[nbg1_shown_page] : __jo_vdp2_nbg1_bitmap);
 }
 
-/** @brief Get the size of a page
+/** @brief Get the reciprocal of the map page size, scaled by 65536
  *  @param s Screen configuration
- *  @return Page size in bytes
+ *  @return Multiplier for converting a VRAM byte offset to a page number
  */
-static unsigned int                 jo_vdp2_page_size(const jo_vdp2_screen *s)
+static  __jo_force_inline unsigned int jo_vdp2_page_scale(const jo_vdp2_screen *s)
 {
-    unsigned int                    size;
+    unsigned int                    scale;
 
-    size = (s->pattern & JO_VDP2_PATTERN_1WORD) ? JO_VDP2_PAGE_SIZE_1WORD : JO_VDP2_PAGE_SIZE_2WORDS;
+    scale = (s->pattern & JO_VDP2_PATTERN_1WORD) ? 65536u / JO_VDP2_PAGE_SIZE_1WORD : 65536u / JO_VDP2_PAGE_SIZE_2WORDS;
     if (s->char_size)
-        size >>= 2;
-    return (size);
+        scale <<= 2;
+    return (scale);
+}
+
+/** @brief Convert a VRAM byte offset to a page number without division. Every page is a multiple of 256 bytes. */
+static  __jo_force_inline unsigned int jo_vdp2_page_number(const unsigned int offset, const unsigned int scale)
+{
+    return (((offset >> 8) * scale) >> 8);
 }
 
 /** @brief Get the supplementary character number bits of a screen
@@ -776,14 +805,16 @@ static void                         jo_vdp2_update_map_registers(const int n)
     register unsigned int           i;
     unsigned int                    offset;
     unsigned int                    index;
+    unsigned int                    scale;
 
     if (n >= JO_VDP2_SCREEN_RBG0)
         return;
     if (n == JO_VDP2_SCREEN_NBG1)
         __jo_vdp2_nbg1_bitmap_registers = false;
     s = &__jo_vdp2_screens[n];
+    scale = jo_vdp2_page_scale(s);
     for (JO_ZERO(i); i < 4; ++i)
-        p[i] = (s->map[i] / jo_vdp2_page_size(s));
+        p[i] = jo_vdp2_page_number(s->map[i], scale);
     offset = (p[0] >> 6) & 7;
     // MPABNx and MPCDNx registers are consecutive for each screen
     index = JO_VDP2_REG_INDEX(JO_VDP2_MPABN0) + JO_MULT_BY_2(n);
@@ -796,23 +827,27 @@ static void                         jo_vdp2_update_map_registers(const int n)
 static void                         jo_vdp2_update_rotation_map_registers(void)
 {
     register unsigned int           i;
-    unsigned int                    unit;
+    unsigned int                    scale;
     unsigned int                    pa;
     unsigned int                    pb;
     unsigned int                    border;
+    unsigned int                    offset_a;
+    unsigned int                    offset_b;
 
-    unit = jo_vdp2_page_size(&__jo_vdp2_screens[JO_VDP2_SCREEN_RBG0]);
-    pa = (__jo_vdp2_rotation_map[0] / unit) & JO_VDP2_MAP_ADDRESS_MASK;
-    pb = (__jo_vdp2_rotation_map[1] / unit) & JO_VDP2_MAP_ADDRESS_MASK;
-    border = __jo_vdp2_rotation_island_map ? (__jo_vdp2_rotation_island_map / unit) & JO_VDP2_MAP_ADDRESS_MASK : pa;
+    scale = jo_vdp2_page_scale(&__jo_vdp2_screens[JO_VDP2_SCREEN_RBG0]);
+    offset_a = jo_vdp2_page_number(__jo_vdp2_rotation_map[0], scale);
+    offset_b = jo_vdp2_page_number(__jo_vdp2_rotation_map[1], scale);
+    pa = offset_a & JO_VDP2_MAP_ADDRESS_MASK;
+    pb = offset_b & JO_VDP2_MAP_ADDRESS_MASK;
+    border = __jo_vdp2_rotation_island_map ? jo_vdp2_page_number(__jo_vdp2_rotation_island_map, scale) & JO_VDP2_MAP_ADDRESS_MASK : pa;
     // 16 planes for each rotation parameter (MPABRA to MPOPRA, MPABRB to MPOPRB)
     for (JO_ZERO(i); i < 8; ++i)
     {
         jo_vdp2_shadow_set(JO_VDP2_REG_INDEX(JO_VDP2_MPABRA) + i, (border << 8) | (i ? border : pa));
         jo_vdp2_shadow_set(JO_VDP2_REG_INDEX(JO_VDP2_MPABRB) + i, (pb << 8) | pb);
     }
-    JO_VDP2_SET_BITS(JO_VDP2_MPOFR, JO_VDP2_MAP_OFFSET_MASK, (__jo_vdp2_rotation_map[0] / unit) >> 6);
-    JO_VDP2_SET_BITS(JO_VDP2_MPOFR, JO_VDP2_MAP_OFFSET_MASK << 4, ((__jo_vdp2_rotation_map[1] / unit) >> 6) << 4);
+    JO_VDP2_SET_BITS(JO_VDP2_MPOFR, JO_VDP2_MAP_OFFSET_MASK, offset_a >> 6);
+    JO_VDP2_SET_BITS(JO_VDP2_MPOFR, JO_VDP2_MAP_OFFSET_MASK << 4, (offset_b >> 6) << 4);
 }
 
 /** @brief Update the character control registers of a screen
@@ -1343,7 +1378,7 @@ static void                         jo_vdp2_set_tv_mode(void)
     if (__jo_screen.hires)
         JO_VDP2_SET_BITS(JO_VDP2_SPCTL, JO_VDP2_SPCTL_MIXED_COLOR | JO_VDP2_SPCTL_TYPE_MASK, __jo_vdp2_hires_sprite_type);
     else
-        JO_VDP2_SET_BITS(JO_VDP2_SPCTL, JO_VDP2_SPCTL_MIXED_COLOR | JO_VDP2_SPCTL_TYPE_MASK, JO_VDP2_SPCTL_MIXED_COLOR | JO_VDP2_SPCTL_TYPE_3);
+        JO_VDP2_SET_BITS(JO_VDP2_SPCTL, JO_VDP2_SPCTL_MIXED_COLOR | JO_VDP2_SPCTL_TYPE_MASK, JO_VDP2_SPCTL_MIXED_COLOR | __jo_vdp2_sprite_type);
     JO_VDP2_SET_BITS(JO_VDP2_CRAOFB, JO_VDP2_CRAOFB_SPRITE_OFFSET_MASK, JO_VDP2_CRAOFB_SPRITE_OFFSET(__jo_screen.hires ? __jo_vdp2_screen_palette : 0));
     jo_vdp2_set_zoom(JO_VDP2_SCREEN_NBG0, __jo_vdp2_screens[JO_VDP2_SCREEN_NBG0].zoom_x, __jo_vdp2_screens[JO_VDP2_SCREEN_NBG0].zoom_y);
     jo_vdp2_set_zoom(JO_VDP2_SCREEN_NBG1, __jo_vdp2_screens[JO_VDP2_SCREEN_NBG1].zoom_x, __jo_vdp2_screens[JO_VDP2_SCREEN_NBG1].zoom_y);
@@ -2089,7 +2124,7 @@ void                                __jo_vdp2_init_registers(void)
     JO_VDP2_SET(JO_VDP2_WPEX1, JO_VDP2_WINDOW_END_X);
     JO_VDP2_SET(JO_VDP2_WPEY1, JO_VDP2_WINDOW_END_Y);
     // Sprite type 3, mixed palette / RGB sprites
-    JO_VDP2_SET(JO_VDP2_SPCTL, JO_VDP2_SPCTL_MIXED_COLOR | JO_VDP2_SPCTL_TYPE_3);
+    JO_VDP2_SET(JO_VDP2_SPCTL, JO_VDP2_SPCTL_MIXED_COLOR | __jo_vdp2_sprite_type);
     // Default priorities: NBG0 > sprites > RBG0 > NBG1 > NBG2 > NBG3
     JO_VDP2_SET(JO_VDP2_PRISA, JO_VDP2_PRIORITY_PAIR(5, 6));
     JO_VDP2_SET(JO_VDP2_PRISB, JO_VDP2_PRIORITY_PAIR(5, 5));
@@ -2329,6 +2364,61 @@ static unsigned int                 jo_vdp2_printf_row(const unsigned int c, con
     return (jo_vdp2_printf_spread(bits) * JO_VDP2_PRINTF_GLYPH_COLOR + jo_vdp2_printf_spread(around) * JO_VDP2_PRINTF_OUTLINE_COLOR);
 }
 
+/** @brief The text drawn with the outline (see jo_set_printf_outline()): the font written again by jo_tate_set() */
+static bool                         __jo_vdp2_printf_outline = false;
+
+#ifdef JO_COMPILE_WITH_TATE_SUPPORT
+
+/** @brief Pixels of a side of a character of the text */
+# define JO_VDP2_PRINTF_GLYPH_SIZE      (8)
+/** @brief Bits of a pixel of the text (16 colors) */
+# define JO_VDP2_PRINTF_PIXEL_BITS      (4)
+# define JO_VDP2_PRINTF_PIXEL_MASK      (0xF)
+
+/** @brief A pixel of a row of a character (see jo_vdp2_printf_row()) */
+static  __jo_force_inline unsigned int jo_vdp2_printf_pixel(const unsigned int row, const int x)
+{
+    return ((row >> ((JO_VDP2_PRINTF_GLYPH_SIZE - 1 - x) * JO_VDP2_PRINTF_PIXEL_BITS)) & JO_VDP2_PRINTF_PIXEL_MASK);
+}
+
+/** @brief A row of a character turned for the vertical screen (see jo_tate_set())
+ *  @param rows The rows of the character (see jo_vdp2_printf_row())
+ *  @param y Row of the character turned
+ */
+static unsigned int                 jo_vdp2_tate_glyph_row(const unsigned int * const rows, const int y)
+{
+    unsigned int                    out;
+    register int                    x;
+
+    JO_ZERO(out);
+    for (JO_ZERO(x); x < JO_VDP2_PRINTF_GLYPH_SIZE; ++x)
+    {
+        out <<= JO_VDP2_PRINTF_PIXEL_BITS;
+        // (turned to the left: the pixel (x, y) shows the pixel (y, 7 - x) of the character; to the right: (7 - y, x))
+        if (__jo_tate == JO_TATE_LEFT)
+            out |= jo_vdp2_printf_pixel(rows[JO_VDP2_PRINTF_GLYPH_SIZE - 1 - x], y);
+        else
+            out |= jo_vdp2_printf_pixel(rows[x], JO_VDP2_PRINTF_GLYPH_SIZE - 1 - y);
+    }
+    return (out);
+}
+
+/** @brief The cell of the map of the text for a column and a line of the text as the player sees it (see jo_tate_set())
+ *  @param x Column (the text continues on the next line after the 64 columns of the map)
+ *  @param y Line
+ */
+static unsigned int                 jo_vdp2_tate_text_offset(const int x, const int y)
+{
+    const int                       column = x & 63;
+    const int                       line = (y + (x >> 6)) & 63;
+
+    if (__jo_tate == JO_TATE_LEFT)
+        return (JO_MULT_BY_64(column) + ((JO_DIV_BY_8(__jo_screen.background_width) - 1 - line) & 63));
+    return (JO_MULT_BY_64((JO_DIV_BY_8(__jo_screen.background_height) - 1 - column) & 63) + line);
+}
+
+#endif
+
 /** @brief Write the characters of the printf font in VRAM
  *  @param outline With the outline (see jo_set_printf_outline())
  *  @remarks A row of a character per write (2.4 ms at the start of each program, 4.8 ms with the outline)
@@ -2338,12 +2428,28 @@ static void                         jo_vdp2_write_printf_font(const bool outline
     volatile unsigned int           *cell;
     register unsigned int           c;
     register int                    y;
+#ifdef JO_COMPILE_WITH_TATE_SUPPORT
+    unsigned int                    rows[JO_VDP2_PRINTF_GLYPH_SIZE];
+#endif
 
+    __jo_vdp2_printf_outline = outline;
     // Characters: 256 cells of 8x8 pixels at 4 bits per pixel (2 pixels per byte, left pixel in the high nibble)
     cell = (volatile unsigned int *)(JO_VDP2_VRAM + JO_VDP2_PRINTF_CELL_OFFSET);
     for (JO_ZERO(c); c < 256; ++c)
+    {
+#ifdef JO_COMPILE_WITH_TATE_SUPPORT
+        if (__jo_tate != JO_TATE_OFF)
+        {
+            for (JO_ZERO(y); y < JO_VDP2_PRINTF_GLYPH_SIZE; ++y)
+                rows[y] = jo_vdp2_printf_row(c, y, outline);
+            for (JO_ZERO(y); y < JO_VDP2_PRINTF_GLYPH_SIZE; ++y)
+                *cell++ = jo_vdp2_tate_glyph_row(rows, y);
+            continue;
+        }
+#endif
         for (JO_ZERO(y); y < 8; ++y)
             *cell++ = jo_vdp2_printf_row(c, y, outline);
+    }
 }
 
 void                                jo_set_printf_outline(const bool enabled, const jo_color color)
@@ -2425,6 +2531,24 @@ static  __jo_force_inline void      jo_vdp2_text_ring(void)
         __jo_vdp2_frame_cells = (jo_vdp2_frame_cell *)jo_malloc(JO_VDP2_FRAME_CELLS * sizeof(*__jo_vdp2_frame_cells));
 }
 
+/** @brief The cell of the map of a character of a text
+ *  @param x Column of the text
+ *  @param y Line of the text
+ *  @param offset Cell of the text (its first character)
+ *  @param i Character
+ */
+static  __jo_force_inline unsigned int jo_vdp2_text_cell(const int x, const int y, const unsigned int offset, const unsigned int i)
+{
+#ifdef JO_COMPILE_WITH_TATE_SUPPORT
+    if (__jo_tate != JO_TATE_OFF)
+        return (jo_vdp2_tate_text_offset(x + (int)i, y));
+#else
+    JO_UNUSED_ARG(x);
+    JO_UNUSED_ARG(y);
+#endif
+    return (offset + i);
+}
+
 /** @brief Print a string on NBG0 (Internal usage)
  *  @param x Horizontal position (cells)
  *  @param y Vertical position (cells)
@@ -2451,15 +2575,16 @@ void                                __jo_vdp2_print(const int x, const int y, co
     if (!jo_vdp2_text_room(length, sr))
     {
         for (JO_ZERO(i); i < length; ++i)
-            JO_VDP2_PRINTF_MAP[offset + i] = __jo_vdp2_printf_palette | (JO_VDP2_PRINTF_CHARACTER_BASE + (unsigned char)str[i]);
+            JO_VDP2_PRINTF_MAP[jo_vdp2_text_cell(x, y, offset, i)] =
+                __jo_vdp2_printf_palette | (JO_VDP2_PRINTF_CHARACTER_BASE + (unsigned char)str[i]);
         __jo_core_restore_interrupts(sr);
         return;
     }
     for (JO_ZERO(i); i < length; ++i)
     {
         cell = &__jo_vdp2_frame_cells[(__jo_vdp2_cells_head + i) & (JO_VDP2_FRAME_CELLS - 1)];
-        cell->offset = (unsigned short)(offset + i);
-        cell->value = __jo_vdp2_printf_palette | (JO_VDP2_PRINTF_CHARACTER_BASE + (unsigned char)str[i]);
+        cell->packed = (jo_vdp2_text_cell(x, y, offset, i) << 16) |
+            (__jo_vdp2_printf_palette | (JO_VDP2_PRINTF_CHARACTER_BASE + (unsigned char)str[i]));
     }
     __jo_vdp2_cells_head += length;
     __jo_vdp2_frame_text = true;
@@ -2487,6 +2612,28 @@ void                                __jo_vdp2_clear_text(const int x, const int 
     offset = JO_MULT_BY_64(y & 63) + (x & 63);
     length = (unsigned int)JO_CLAMP(count, 0, (int)(JO_VDP2_PRINTF_MAP_CELLS - offset));
     value = __jo_vdp2_printf_palette | (JO_VDP2_PRINTF_CHARACTER_BASE + ' ');
+#ifdef JO_COMPILE_WITH_TATE_SUPPORT
+    // (the cells of a line of the vertical screen are a column of the map: one by one, as many as the screen shows)
+    if (__jo_tate != JO_TATE_OFF)
+    {
+        length = (unsigned int)JO_CLAMP(count, 0, JO_DIV_BY_8(__jo_screen.background_height) - x);
+        jo_vdp2_text_ring();
+        sr = __jo_core_disable_interrupts();
+        if (!jo_vdp2_text_room(length, sr))
+        {
+            for (JO_ZERO(i); i < length; ++i)
+                JO_VDP2_PRINTF_MAP[jo_vdp2_tate_text_offset(x + (int)i, y)] = value;
+            __jo_core_restore_interrupts(sr);
+            return;
+        }
+        for (JO_ZERO(i); i < length; ++i)
+            __jo_vdp2_frame_cells[__jo_vdp2_cells_head++ & (JO_VDP2_FRAME_CELLS - 1)].packed =
+                (jo_vdp2_tate_text_offset(x + (int)i, y) << 16) | value;
+        __jo_vdp2_frame_text = true;
+        __jo_core_restore_interrupts(sr);
+        return;
+    }
+#endif
     jo_vdp2_text_ring();
     sr = __jo_core_disable_interrupts();
     if (!jo_vdp2_text_room(2, sr))
@@ -2506,6 +2653,36 @@ void                                __jo_vdp2_clear_text(const int x, const int 
 
 #endif // JO_COMPILE_WITH_PRINTF_SUPPORT
 
+#ifdef JO_COMPILE_WITH_TATE_SUPPORT
+
+jo_tate_mode                        __jo_tate = JO_TATE_OFF;
+
+void                                jo_tate_set(const jo_tate_mode mode)
+{
+#ifdef JO_COMPILE_WITH_PRINTF_SUPPORT
+    unsigned int                    sr;
+    register unsigned int           c;
+#endif
+
+    if (mode == __jo_tate)
+        return;
+    __jo_tate = mode;
+#ifdef JO_COMPILE_WITH_PRINTF_SUPPORT
+    if (__jo_vdp2_framebuffer_on)
+        return;
+    jo_vdp2_write_printf_font(__jo_vdp2_printf_outline);
+    // (the text waiting for its image written first: then the whole map cleared)
+    sr = __jo_core_disable_interrupts();
+    if (__jo_vdp2_frame_cells != JO_NULL)
+        jo_vdp2_apply_text(__jo_vdp2_cells_head);
+    for (JO_ZERO(c); c < JO_VDP2_PRINTF_MAP_CELLS; ++c)
+        JO_VDP2_PRINTF_MAP[c] = __jo_vdp2_printf_palette | (JO_VDP2_PRINTF_CHARACTER_BASE + ' ');
+    __jo_core_restore_interrupts(sr);
+#endif
+}
+
+#endif
+
 
 void                                jo_set_default_background_color(const jo_color background_color)
 {
@@ -2523,6 +2700,40 @@ void                                jo_vdp2_set_border_uses_background_color(con
     else
         __jo_vdp2_tvmd &= ~JO_VDP2_TVMD_BORDER_BACK_COLOR;
     JO_VDP2_SET(JO_VDP2_TVMD, __jo_vdp2_tvmd | (JO_VDP2_GET(JO_VDP2_TVMD) & JO_VDP2_TVMD_DISPLAY));
+}
+
+/** @brief The weight of the second color in jo_color_mix() for the whole of it */
+#define JO_COLOR_MIX_ONE                    (256)
+/** @brief Fraction bits of the weight of jo_color_mix() stepped along a gradient */
+#define JO_GRADIENT_FRACTION_BITS           (16)
+
+void                                jo_color_gradient(const jo_color_stop * const stops, const int count, jo_color * const colors, const int length)
+{
+    int                             stop;
+    int                             line;
+    int                             lines;
+    int                             weight;
+    int                             step;
+
+#ifdef JO_DEBUG
+    if (stops == JO_NULL || colors == JO_NULL || count <= 0)
+    {
+        jo_core_error("no stops or no colors");
+        return ;
+    }
+#endif
+    for (line = 0; line < length && line < stops[0].line; ++line)
+        colors[line] = stops[0].color;
+    for (stop = 1; stop < count; ++stop)
+    {
+        if ((lines = stops[stop].line - stops[stop - 1].line) <= 0)
+            continue;
+        step = ((JO_COLOR_MIX_ONE << JO_GRADIENT_FRACTION_BITS) + lines - 1) / lines;
+        for (weight = (line - stops[stop - 1].line) * step; line < length && line < stops[stop].line; ++line, weight += step)
+            colors[line] = jo_color_mix(stops[stop - 1].color, stops[stop].color, weight >> JO_GRADIENT_FRACTION_BITS);
+    }
+    for (; line < length; ++line)
+        colors[line] = stops[count - 1].color;
 }
 
 /** @brief Back screen color tables (one color per line), the table displayed changes at each call */
@@ -3788,6 +3999,45 @@ int                             *jo_vdp2_next_nbg1_line_scroll_xy(void)
     return (table);
 }
 
+bool                            jo_vdp2_set_nbg1_line_scroll_bands(const jo_line_scroll_band * const bands, const int count, const int x, const int y)
+{
+    int                         *table;
+    int                         band;
+    int                         line;
+    int                         left;
+    jo_fixed                    speed;
+    jo_fixed                    step;
+
+#ifdef JO_DEBUG
+    if (bands == JO_NULL && count > 0)
+    {
+        jo_core_error("bands is null");
+        return (false);
+    }
+#endif
+    if ((table = jo_vdp2_next_nbg1_line_scroll_xy()) == JO_NULL)
+        return (false);
+    line = 0;
+    speed = 0;
+    for (band = 0; band < count && line < JO_NBG1_SCROLL_XY_TABLE_LINES; ++band)
+    {
+        speed = bands[band].top_speed;
+        step = bands[band].lines > 0 ? (bands[band].bottom_speed - speed) / bands[band].lines : 0;
+        for (left = bands[band].lines; left > 0 && line < JO_NBG1_SCROLL_XY_TABLE_LINES; --left, ++line, speed += step)
+        {
+            table[JO_MULT_BY_2(line)] = x * speed;
+            table[JO_MULT_BY_2(line) + 1] = jo_int2fixed(line) + y * speed;
+        }
+        speed = bands[band].bottom_speed;
+    }
+    for (; line < JO_NBG1_SCROLL_XY_TABLE_LINES; ++line)
+    {
+        table[JO_MULT_BY_2(line)] = x * speed;
+        table[JO_MULT_BY_2(line) + 1] = jo_int2fixed(line) + y * speed;
+    }
+    return (true);
+}
+
 int                             *jo_vdp2_enable_nbg1_line_scroll(void)
 {
     // (the 256 colors bitmap of the screen (jo_vdp2_set_nbg1_8bits_bitmap()) fills the banks A0 and A1: kept, the table in
@@ -3930,6 +4180,80 @@ void			                jo_vdp2_set_nbg3_8bits_image(jo_img_8bits *img, int palet
         JO_ADD_FLAG(screen_flags, JO_NBG3_SCREEN);
         jo_vdp2_set_displayed_screens(screen_flags);
     }
+}
+
+bool                            __jo_vdp2_set_tile_screen(const jo_scroll_screen screen, const unsigned int cell_size,
+                                                          unsigned char ** const cell, unsigned short ** const map)
+{
+    unsigned char               **cells;
+    unsigned short              **maps;
+    jo_vdp2_ram_usage           cell_usage;
+    jo_vdp2_ram_usage           map_usage;
+    int                         n;
+
+    switch (screen)
+    {
+#ifndef JO_COMPILE_WITH_PRINTF_SUPPORT
+        case JO_NBG0_SCREEN:
+            n = JO_VDP2_SCREEN_NBG0;
+            cells = &nbg0_cell;
+            maps = &nbg0_map;
+            cell_usage = JO_VDP2_RAM_CELL_NBG0;
+            map_usage = JO_VDP2_RAM_MAP_NBG0;
+            break;
+#endif
+        case JO_NBG1_SCREEN:
+            __jo_switch_to_8bits_mode();
+            n = JO_VDP2_SCREEN_NBG1;
+            cells = &nbg1_cell;
+            maps = &nbg1_map;
+            cell_usage = JO_VDP2_RAM_CELL_NBG1;
+            map_usage = JO_VDP2_RAM_MAP_NBG1;
+            break;
+        case JO_NBG2_SCREEN:
+            n = JO_VDP2_SCREEN_NBG2;
+            cells = &nbg2_cell;
+            maps = &nbg2_map;
+            cell_usage = JO_VDP2_RAM_CELL_NBG2;
+            map_usage = JO_VDP2_RAM_MAP_NBG2;
+            break;
+        case JO_NBG3_SCREEN:
+            n = JO_VDP2_SCREEN_NBG3;
+            cells = &nbg3_cell;
+            maps = &nbg3_map;
+            cell_usage = JO_VDP2_RAM_CELL_NBG3;
+            map_usage = JO_VDP2_RAM_MAP_NBG3;
+            break;
+        default:
+            return (false);
+    }
+    if (*cells != JO_NULL)
+    {
+        jo_vdp2_free(*cells);
+        *cells = JO_NULL;
+    }
+    jo_vdp2_set_plane_size(n, 0);
+    jo_vdp2_set_character_mode(n, JO_VDP2_COLOR_256, 0);
+    if (*maps == JO_NULL)
+        *maps = (unsigned short *)jo_vdp2_malloc(map_usage, JO_VDP2_MAP_SIZE);
+    // (the characters of the 4 screens spread over the banks, each bank read 4 times at most in T0 to T3: NBG0 and NBG1 in
+    // A, NBG2 in B0, NBG3 in B1 with the text of jo_printf(). NBG2 and NBG3 both in B1 with the text, the characters of
+    // NBG3 had no access slot: garbage displayed)
+    if (n == JO_VDP2_SCREEN_NBG2)
+        *cells = (unsigned char *)__jo_vdp2_malloc_near(cell_usage, cell_size, (const void *)JO_VDP2_VRAM_B0);
+    else
+        *cells = (unsigned char *)jo_vdp2_malloc(n == JO_VDP2_SCREEN_NBG0 ? JO_VDP2_RAM_CELL_NBG1 : cell_usage, cell_size);
+    if (n == JO_VDP2_SCREEN_NBG2 || n == JO_VDP2_SCREEN_NBG3)
+        *maps = jo_vdp2_map_near_cells(*maps, map_usage, *cells);
+    if (*maps == JO_NULL || *cells == JO_NULL)
+        return (false);
+    jo_vdp2_set_map(n, *maps);
+    jo_vdp2_set_cell(n, *cells, JO_VDP2_PATTERN_1WORD | JO_VDP2_PATTERN_12BIT);
+    *cell = *cells;
+    *map = *maps;
+    JO_ADD_FLAG(screen_flags, screen);
+    jo_vdp2_set_displayed_screens(screen_flags);
+    return (true);
 }
 
 #ifndef JO_COMPILE_WITH_PRINTF_SUPPORT
@@ -5080,6 +5404,28 @@ void                                    jo_vdp2_set_sprite_priorities(const unsi
 {
     JO_VDP2_SET(JO_VDP2_PRISA, JO_VDP2_PRIORITY_PAIR(p1, p0));
     JO_VDP2_SET(JO_VDP2_PRISB, JO_VDP2_PRIORITY_PAIR(p3, p2));
+}
+
+void                                    jo_vdp2_set_sprite_fine_blend(const bool fine)
+{
+    __jo_vdp2_sprite_type = fine ? JO_VDP2_SPCTL_TYPE_2 : JO_VDP2_SPCTL_TYPE_3;
+    if (!__jo_screen.hires)
+        JO_VDP2_SET_BITS(JO_VDP2_SPCTL, JO_VDP2_SPCTL_TYPE_MASK, __jo_vdp2_sprite_type);
+}
+
+void                                    jo_vdp2_set_sprite_blend_ratio(const int index, const unsigned char ratio)
+{
+    volatile unsigned short             *reg;
+    unsigned short                      r;
+
+    if (index < 0 || index >= JO_VDP2_SPRITE_FINE_RATIOS)
+        return;
+    reg = &JO_VDP2_CCRSA + JO_DIV_BY_2(index);
+    r = (unsigned short)JO_MIN(ratio, JO_VDP2_BLEND_RATIO_MAX);
+    if (index & 1)
+        *reg = (unsigned short)((*reg & 0x00FF) | (r << 8));
+    else
+        *reg = (unsigned short)((*reg & 0xFF00) | r);
 }
 
 void                                    jo_vdp2_set_sprite_blend_ratios(const unsigned char r0, const unsigned char r1,

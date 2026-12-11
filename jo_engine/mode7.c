@@ -46,6 +46,8 @@
 
 /** @brief Size of the line buffer (maximum output width) */
 # define JO_MODE7_LINE_BUFFER_SIZE     (1024)
+/** @brief Tiles read without a multiplication per pixel (see jo_do_mode7_floor()) */
+# define JO_MODE7_SCALED_TILE_MAX_SIZE (1 << 22)
 
 static unsigned short * __mode7_buffer = JO_NULL;
 
@@ -123,7 +125,7 @@ static bool     jo_common_init_mode7(jo_mode7 * const params, const unsigned sho
     return (true);
 }
 
-inline void     jo_update_screen_output_coord_for_mode7(jo_mode7 * const params)
+void            jo_update_screen_output_coord_for_mode7(jo_mode7 * const params)
 {
     params->__cache.output_y_start = params->horizon + params->output_top;
     params->__cache.output = ((unsigned short *)JO_VDP2_VRAM_A0 + params->__cache.output_y_start * JO_VDP2_WIDTH) + params->output_left;
@@ -192,6 +194,10 @@ void                jo_do_mode7_floor(const jo_img * const tile, const int cam_x
     const int       width = params->__cache.output_width;
     const int       tile_width = tile->width;
     const unsigned int tile_mask_y = params->__cache.tile_mask_y;
+    const unsigned int row_size = (unsigned int)tile_width * sizeof(*tile->data);
+    const unsigned int row_mask = tile_mask_y * row_size;
+    // (the offsets in 10 bits of fraction: modulo 2^32, exact while the tile is smaller than 2^22 bytes)
+    const bool      scaled = JO_IS_POW2(tile_width) && (unsigned int)tile->height * row_size <= JO_MODE7_SCALED_TILE_MAX_SIZE;
 
     // (the hidden bitmap of the double buffer of NBG1, see jo_vdp2_enable_nbg1_double_buffer())
     dst = __jo_vdp2_nbg1_draw_address(params->__cache.output);
@@ -202,11 +208,29 @@ void                jo_do_mode7_floor(const jo_img * const tile, const int cam_x
         dy = params->__cache.line_dy[output_y];
         fspace_y = cam_x_fixed_value - params->__cache.output_width_div2 * dy;
         tile_ptr = tile->data + ((cam_y + JO_DIV_BY_1024(params->__cache.distance[output_y])) & params->__cache.tile_mask_x);
-        for (JO_ZERO(i); i < width; ++i)
+        if (scaled)
         {
-            // Unsigned shift: 2 instructions instead of a call to the libgcc (same result after the mask)
-            buffer[i] = *(tile_ptr + (((unsigned int)fspace_y >> 10) & tile_mask_y) * tile_width);
-            fspace_y += dy;
+            // (y multiplied by the size of a row of the tile: the offset of the texel without a multiplication)
+            unsigned int    offset = (unsigned int)fspace_y * row_size;
+            const unsigned int step = (unsigned int)dy * row_size;
+            const unsigned char * const rows = (const unsigned char *)tile_ptr;
+
+            #pragma GCC unroll 4
+            for (JO_ZERO(i); i < width; ++i)
+            {
+                buffer[i] = *(const unsigned short *)(rows + ((offset >> 10) & row_mask));
+                offset += step;
+            }
+        }
+        else
+        {
+            #pragma GCC unroll 4
+            for (JO_ZERO(i); i < width; ++i)
+            {
+                // Unsigned shift: 2 instructions instead of a call to the libgcc (same result after the mask)
+                buffer[i] = *(tile_ptr + (((unsigned int)fspace_y >> 10) & tile_mask_y) * tile_width);
+                fspace_y += dy;
+            }
         }
         jo_dma_copy_async(buffer, dst, params->__cache.output_width_sizeof);
         dst += params->__cache.output_line_width;

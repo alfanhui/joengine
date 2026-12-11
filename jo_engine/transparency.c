@@ -128,7 +128,7 @@ static void                     clear_window_rect(const int left, const int top,
     corners[1].x = jo_int2fixed(right); corners[1].y = corners[0].y;
     corners[2].x = corners[1].x; corners[2].y = jo_int2fixed(bottom);
     corners[3].x = corners[0].x; corners[3].y = corners[2].y;
-    jo_sprite_draw_color_4p_fixed(corners, JO_COLOR_Transparent, jo_int2fixed(CLEAR_DEPTH), true);
+    __jo_sprite_draw_color_4p_screen(corners, JO_COLOR_Transparent, jo_int2fixed(CLEAR_DEPTH));
 }
 
 /*
@@ -163,6 +163,8 @@ static void                     jo_3d_render_to_image_vblank(void)
         return;
     while (scu_dma_busy(READ_LEVEL))
         ;
+    // (the image read by the master CPU: the lines in its cache are older than the copy of the DMA)
+    jo_cpu_cache_purge();
     if (render_sprite >= 0)
         __jo_sprite_replace(&render_image, render_sprite, true);
     arm_sprite_end_read(render_table);

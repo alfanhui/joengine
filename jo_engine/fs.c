@@ -830,9 +830,16 @@ static bool                     jo_fs_name_is(const char * const name, const cha
 {
     register int                j;
 
-    for (JO_ZERO(j); j < JO_FS_FILENAME_LENGTH && name[j] == filename[j] && name[j]; ++j)
-        ;
-    return (j == JO_FS_FILENAME_LENGTH ? filename[j] == '\0' : name[j] == filename[j]);
+    for (JO_ZERO(j); j < JO_FS_FILENAME_LENGTH; ++j)
+    {
+        const char c = name[j];
+
+        if (c != filename[j])
+            return (false);
+        if (c == '\0')
+            return (true);
+    }
+    return (filename[j] == '\0');
 }
 
 /** @brief Load a directory in the current directory table
@@ -859,7 +866,12 @@ static int                      jo_fs_load_directory(const unsigned int fad, con
         for (JO_ZERO(pos); (record = jo_fs_record_at(pos)) != JO_NULL; pos += record[JO_ISO9660_RECORD_LENGTH])
         {
             if (count >= JO_FS_MAX_FILES)
+            {
+#ifdef JO_DEBUG
+                jo_core_error("Please increase JO_FS_MAX_FILES");
+#endif
                 return (count);
+            }
             jo_fs_read_record(record, &__jo_fs_dir[count]);
             ++count;
         }
@@ -2192,7 +2204,7 @@ bool                    jo_fs_records_read(jo_fs_records * const records, const 
     records->size[k] = size;
     ++records->count;
     ++records->total;
-    records->head = at + size;
+    records->head = (at + size + sizeof(unsigned int) - 1) & ~(sizeof(unsigned int) - 1);
     if (records->file.read >= records->file.size)
         records->ended = true;
     return (true);
