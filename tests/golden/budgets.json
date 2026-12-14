@@ -181,6 +181,13 @@
    "rodata": 9584,
    "text": 77712
   },
+  "demo - 3D bump mapping [default]": {
+   "bin": 96765,
+   "bss": 418992,
+   "data": 493,
+   "rodata": 9772,
+   "text": 86304
+  },
   "demo - 3D camera [default]": {
    "bin": 83088,
    "bss": 416588,
@@ -194,6 +201,13 @@
    "data": 217,
    "rodata": 10377,
    "text": 107600
+  },
+  "demo - 3D chrome [default]": {
+   "bin": 109548,
+   "bss": 419888,
+   "data": 524,
+   "rodata": 10332,
+   "text": 98484
   },
   "demo - 3D fog [default]": {
    "bin": 96024,
@@ -215,6 +229,13 @@
    "data": 184,
    "rodata": 10253,
    "text": 101572
+  },
+  "demo - 3D stereoscopy [default]": {
+   "bin": 101248,
+   "bss": 421612,
+   "data": 528,
+   "rodata": 10160,
+   "text": 90340
   },
   "demo - 3D vertex animation [default]": {
    "bin": 113566,
@@ -271,6 +292,13 @@
    "data": 40,
    "rodata": 3656,
    "text": 36564
+  },
+  "demo - audio reverb [default]": {
+   "bin": 53896,
+   "bss": 413400,
+   "data": 56,
+   "rodata": 5543,
+   "text": 48072
   },
   "demo - background [default]": {
    "bin": 40272,
@@ -350,11 +378,11 @@
    "text": 33956
   },
   "demo - first person shooter [default]": {
-   "bin": 261448,
-   "bss": 538288,
-   "data": 520,
-   "rodata": 14268,
-   "text": 246436
+   "bin": 278580,
+   "bss": 538240,
+   "data": 612,
+   "rodata": 14448,
+   "text": 263316
   },
   "demo - gamepad [default]": {
    "bin": 40326,
@@ -574,53 +602,53 @@
    "text": 35740
   },
   "test rom [320x224]": {
-   "bin": 416232,
-   "bss": 430200,
-   "data": 1608,
-   "rodata": 75776,
-   "text": 338644
+   "bin": 433168,
+   "bss": 439004,
+   "data": 1744,
+   "rodata": 77978,
+   "text": 353244
   },
   "test rom [704x480]": {
-   "bin": 416200,
-   "bss": 430200,
-   "data": 1608,
-   "rodata": 75776,
-   "text": 338616
+   "bin": 431840,
+   "bss": 438488,
+   "data": 1744,
+   "rodata": 77674,
+   "text": 352208
   },
   "test rom [all_modules]": {
-   "bin": 428564,
-   "bss": 430744,
-   "data": 1620,
-   "rodata": 80160,
-   "text": 315968
+   "bin": 442944,
+   "bss": 439532,
+   "data": 1756,
+   "rodata": 82234,
+   "text": 336936
   },
   "test rom [all_modules_release]": {
-   "bin": 368436,
-   "bss": 430376,
-   "data": 1616,
-   "rodata": 73696,
-   "text": 272840
+   "bin": 428748,
+   "bss": 439144,
+   "data": 1752,
+   "rodata": 75440,
+   "text": 328604
   },
   "test rom [fuzz]": {
-   "bin": 416232,
-   "bss": 430200,
-   "data": 1608,
-   "rodata": 75776,
-   "text": 338644
+   "bin": 431840,
+   "bss": 438488,
+   "data": 1744,
+   "rodata": 77674,
+   "text": 352204
   },
   "test rom [fuzz_release]": {
-   "bin": 357684,
-   "bss": 429832,
-   "data": 1604,
-   "rodata": 69392,
-   "text": 286496
+   "bin": 419980,
+   "bss": 438100,
+   "data": 1740,
+   "rodata": 70976,
+   "text": 347068
   },
   "test rom [release]": {
-   "bin": 357684,
-   "bss": 429832,
-   "data": 1604,
-   "rodata": 69392,
-   "text": 286496
+   "bin": 419980,
+   "bss": 438100,
+   "data": 1740,
+   "rodata": 70976,
+   "text": 347068
   }
  }
 }

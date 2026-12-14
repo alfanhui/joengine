@@ -70,6 +70,12 @@ extern char		        __jo_sprintf_buf[JO_PRINTF_BUF_SIZE];
  */
 void            jo_set_displayed_screens(const jo_scroll_screen scroll_screen_flags);
 
+/** @brief The scroll screens displayed (see jo_set_displayed_screens()): one of them hidden,
+ *  jo_set_displayed_screens(jo_get_displayed_screens() & ~JO_NBG2_SCREEN)
+ *  @return Screens
+ */
+jo_scroll_screen    jo_get_displayed_screens(void);
+
 /** @brief Set default background color
  *  @param background_color Color
  */
@@ -460,7 +466,17 @@ static  __jo_force_inline void	jo_vdp2_zoom_nbg0(const float factor)
  */
 void        jo_vdp2_draw_bitmap_nbg1_line(int x0, int y0, int x1, int y1, const jo_color color);
 
-/** @brief Draw a square on NBG1
+/** @brief Fill a rectangle of NBG1 (a panel, the area of a curve drawn again)
+ *  @param x Left
+ *  @param y Top
+ *  @param width Width (pixels)
+ *  @param height Height (pixels)
+ *  @param color Color (ex: JO_COLOR_Red)
+ *  @remarks The pixels outside the bitmap (JO_VDP2_WIDTH x JO_VDP2_HEIGHT) are not drawn
+ */
+void        jo_vdp2_fill_bitmap_nbg1_rect(const int x, const int y, const int width, const int height, const jo_color color);
+
+/** @brief Draw a square on NBG1 (its outline, see jo_vdp2_fill_bitmap_nbg1_rect())
  *  @param x Square horizontal location
  *  @param y Square vertical location
  *  @param width Square width
@@ -574,6 +590,39 @@ void                            jo_vdp2_replace_rbg0_plane_a_8bits_image(jo_img_
  *  @warning Image need to be clockwised rotated (right) because of an optimisation and the previous palette is preserved
  */
 void                            jo_vdp2_replace_rbg0_plane_b_8bits_image(jo_img_8bits *img, bool vertical_flip);
+
+/** @brief Setup plane A with an image of 32768 colors (a ground or a sky without palette: photos, gradients)
+ *  @param img Image of 32768 colors (width and height multiples of 8; the pixels of the color 0 are transparent)
+ *  @param repeat Repeat the plane infinitely
+ *  @param vertical_flip Flip image vertically
+ *  @remarks Twice the VRAM of an image of 256 colors: the images of the 2 planes share the bank A0 (128 KB), an image
+ *  of 256 x 256 pixels takes it all. The planes A and B are both of 256 colors or both of 32768 colors
+ *  @remarks Draw it with jo_vdp2_draw_rbg0_plane_a(), like the images of 256 colors
+ *  @warning Image need to be clockwised rotated (right) because of an optimisation
+ */
+void                            jo_vdp2_set_rbg0_plane_a_16bits_image(const jo_img * const img, const bool repeat, const bool vertical_flip);
+
+/** @brief Setup plane B with an image of 32768 colors (see jo_vdp2_set_rbg0_plane_a_16bits_image())
+ *  @param img Image of 32768 colors (width and height multiples of 8; the pixels of the color 0 are transparent)
+ *  @param repeat Repeat the plane infinitely
+ *  @param vertical_flip Flip image vertically
+ *  @warning Image need to be clockwised rotated (right) because of an optimisation
+ */
+void                            jo_vdp2_set_rbg0_plane_b_16bits_image(const jo_img * const img, const bool repeat, const bool vertical_flip);
+
+/** @brief Replace the image of 32768 colors of plane A (the same size: an animated texture)
+ *  @param img Image of 32768 colors
+ *  @param vertical_flip Flip image vertically
+ *  @warning jo_vdp2_set_rbg0_plane_a_16bits_image() MUST be called before, with an image of the same size
+ */
+void                            jo_vdp2_replace_rbg0_plane_a_16bits_image(const jo_img * const img, const bool vertical_flip);
+
+/** @brief Replace the image of 32768 colors of plane B (see jo_vdp2_replace_rbg0_plane_a_16bits_image())
+ *  @param img Image of 32768 colors
+ *  @param vertical_flip Flip image vertically
+ *  @warning jo_vdp2_set_rbg0_plane_b_16bits_image() MUST be called before, with an image of the same size
+ */
+void                            jo_vdp2_replace_rbg0_plane_b_16bits_image(const jo_img * const img, const bool vertical_flip);
 
 
 /** @brief Draw plane A
@@ -977,8 +1026,47 @@ void    jo_vdp2_disable_line_color(const jo_scroll_screen screens);
  */
 bool    jo_vdp2_enable_blur(const jo_scroll_screen screen);
 
-/** @brief No blur (see jo_vdp2_enable_blur()): the color RAM has 2048 colors again */
+/** @brief No blur (see jo_vdp2_enable_blur()): the color RAM has its mode again (2048 colors by default, see
+ *  jo_vdp2_set_color_ram_mode()) */
 void    jo_vdp2_disable_blur(void);
+
+/*
+** Color RAM: the colors of the palettes (the sprites and the scroll screens of 16 and 256 colors)
+*/
+
+/** @brief Mode of the color RAM (jo_vdp2_set_color_ram_mode()) */
+typedef enum
+{
+    /** @brief 1024 colors of 15 bits: 4 palettes of 256 colors. With JO_VDP2_BLEND_EXTENDED, 3 screens of palette
+     *  colors mixed together (in the other modes, the third one is not mixed) */
+    JO_VDP2_COLOR_RAM_1024 = 0,
+    /** @brief 2048 colors of 15 bits: 8 palettes of 256 colors (the mode by default) */
+    JO_VDP2_COLOR_RAM_2048 = 1,
+    /** @brief 1024 colors of 24 bits: 4 palettes of 256 colors of 16.7 million colors (smooth gradients: a sky, a fog, a
+     *  fade); their colors written by jo_palette_set_color_24_bits() */
+    JO_VDP2_COLOR_RAM_1024_24_BITS = 2
+}                       jo_vdp2_color_ram_mode;
+
+/** @brief Change the mode of the color RAM
+ *  @param mode Mode
+ *  @return false if a palette after the 4th one exists (the modes of 1024 colors: free it first, jo_palette_free_from()),
+ *  or while the blur is enabled (jo_vdp2_enable_blur(): it takes the mode JO_VDP2_COLOR_RAM_1024)
+ *  @remarks The colors already in the color RAM are kept: to JO_VDP2_COLOR_RAM_1024_24_BITS, each color of 15 bits
+ *  becomes a color of 24 bits (the same color), and back each one loses its 3 low bits. Call it during a loading: the
+ *  colors are written again (a frame with wrong colors)
+ *  @remarks Modes of 1024 colors: jo_create_palette() gives 4 palettes at most (3 with jo_printf(), that keeps the first
+ *  one)
+ *  @warning JO_VDP2_COLOR_RAM_1024_24_BITS: a color takes 4 bytes. palette->data, jo_palette_set_colors() and the
+ *  functions that write colors of 15 bits (jo_set_printf_palette_color(), jo_set_palette_register(), the light shades, the palettes loaded from a file
+ *  or an image) write the wrong places: load the palettes before, change their colors with jo_palette_set_color_24_bits()
+ *  (or go back to JO_VDP2_COLOR_RAM_2048 to load more). The blur is not available in this mode
+ */
+bool    jo_vdp2_set_color_ram_mode(const jo_vdp2_color_ram_mode mode);
+
+/** @brief The mode of the color RAM (see jo_vdp2_set_color_ram_mode())
+ *  @return Mode
+ */
+jo_vdp2_color_ram_mode    jo_vdp2_get_color_ram_mode(void);
 
 /*
 ** Sprites of the 640 and 704 pixels modes (8 bits per pixel: the color index of a sprite is also its priority or its

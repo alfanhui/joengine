@@ -183,7 +183,7 @@ endif
 
 ifeq (1,${JO_COMPILE_WITH_3D_MODULE})
 	CCFLAGS += -DJO_COMPILE_WITH_3D_SUPPORT
-	SRCS += $(JO_ENGINE_SRC_DIR)/3d.c $(JO_ENGINE_SRC_DIR)/model.c $(JO_ENGINE_SRC_DIR)/light.c $(JO_ENGINE_SRC_DIR)/glow.c $(JO_ENGINE_SRC_DIR)/water.c $(JO_ENGINE_SRC_DIR)/water_objects.c $(JO_ENGINE_SRC_DIR)/sun.c $(JO_ENGINE_SRC_DIR)/transparency.c
+	SRCS += $(JO_ENGINE_SRC_DIR)/3d.c $(JO_ENGINE_SRC_DIR)/model.c $(JO_ENGINE_SRC_DIR)/light.c $(JO_ENGINE_SRC_DIR)/glow.c $(JO_ENGINE_SRC_DIR)/water.c $(JO_ENGINE_SRC_DIR)/water_objects.c $(JO_ENGINE_SRC_DIR)/sun.c $(JO_ENGINE_SRC_DIR)/transparency.c $(JO_ENGINE_SRC_DIR)/bump.c $(JO_ENGINE_SRC_DIR)/light_trails.c $(JO_ENGINE_SRC_DIR)/box_shadow.c
 endif
 
 # The fog of the 3D polygons (jo_3d_set_fog(), with the 3D module). Off: no code of the fog in the program, nothing tested
@@ -191,6 +191,25 @@ endif
 ifeq (1,${JO_COMPILE_WITH_3D_MODULE})
 ifeq (1,${JO_COMPILE_WITH_3D_FOG_MODULE})
 	CCFLAGS += -DJO_COMPILE_WITH_3D_FOG_SUPPORT
+endif
+endif
+
+# The stereoscopy for anaglyph glasses (with the 3D module, see jo/stereo.h): the 3D drawn once per eye. Off: no code
+# of it in the program, nothing tested while the frames are sent
+ifeq (1,${JO_COMPILE_WITH_3D_MODULE})
+ifeq (1,${JO_COMPILE_WITH_3D_STEREO_MODULE})
+	CCFLAGS += -DJO_COMPILE_WITH_3D_STEREO_SUPPORT
+	SRCS += $(JO_ENGINE_SRC_DIR)/stereo.c
+endif
+endif
+
+# The log lines (see jo/log.h): jo_log(), the last lines on the error screens. Off: jo_log() makes no code.
+# JO_LOG_TO_EMULATOR = 1: the lines also go to the log console of the Kronos emulator (its development cartridge)
+ifeq (1,${JO_COMPILE_WITH_LOG_MODULE})
+	CCFLAGS += -DJO_COMPILE_WITH_LOG_SUPPORT
+	SRCS += $(JO_ENGINE_SRC_DIR)/log.c
+ifeq (1,${JO_LOG_TO_EMULATOR})
+	CCFLAGS += -DJO_LOG_TO_EMULATOR
 endif
 endif
 
@@ -402,11 +421,12 @@ SYSOBJS += $(JO_ENGINE_SRC_DIR)/link_warnings.o
 endif
 
 # C++: the .cpp files of the game in SRCS (main.cpp...), compiled by the same compiler (the compilers of the engine have
-# cc1plus: Compiler/WINDOWS/src/build_gcc.sh, Compiler/MACOS/build_toolchain.sh). The options of the C, without the C
-# ones, and no exceptions, no RTTI, no locks around the static local variables (one thread): the code is as fast as the
-# C. The engine adds new and delete (on jo_malloc() and jo_free()) and the functions the C++ compiler calls
-# (jo_engine/cpp_support.cpp). The constructors of the global objects run before main(), before jo_core_init(): they
-# can't call the engine (jo_malloc() and new give JO_NULL there). _CXXFLAGS: options of the game for its C++ files only.
+# cc1plus: Compiler/WINDOWS/src/build_gcc.sh, Compiler/MACOS/build_toolchain.sh), in C++23 (-std=gnu++23: a game gives
+# another one in _CXXFLAGS, -std=gnu++26 for C++26). The options of the C, without the C ones, and no exceptions, no
+# RTTI, no locks around the static local variables (one thread): the code is as fast as the C. The engine adds new and
+# delete (on jo_malloc() and jo_free()) and the functions the C++ compiler calls (jo_engine/cpp_support.cpp). The
+# constructors of the global objects run before main(), before jo_core_init(): they can't call the engine (jo_malloc()
+# and new give JO_NULL there). _CXXFLAGS: options of the game for its C++ files only.
 # A game without .cpp file is compiled as before (the start code finds no constructor).
 # The C++ standard library (libstdc++: the one of GCC 16.2.0 in Compiler/WINDOWS/sh-elf on Windows and Linux, the one of
 # the compiler on macOS): its templates (<vector>, <array>, <algorithm>, <memory>, <optional>, <functional>...), their
@@ -418,7 +438,7 @@ SRCS += $(JO_ENGINE_SRC_DIR)/cpp_support.cpp
 LIBS += $(JO_CXX_LIBS)
 endif
 CXXFLAGS = $(filter-out -std=gnu99 -Wbad-function-cast -Werror=incompatible-pointer-types $(JO_NEWLIB_INCLUDE),$(CCFLAGS)) \
-	$(JO_CXX_INCLUDES) -std=gnu++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics
+	$(JO_CXX_INCLUDES) -std=gnu++23 -fno-exceptions -fno-rtti -fno-threadsafe-statics
 
 OBJS = $(patsubst %.cpp,%.o,$(SRCS:.c=.o))
 
@@ -460,9 +480,10 @@ else
 	JO_NEWLIB_INCLUDE = "-I$(COMPILER_DIR)/WINDOWS/sh-elf/include"
 	CCFLAGS += $(JO_NEWLIB_INCLUDE)
 	# C++: the headers and libstdc++ of GCC 16.2.0 in Compiler/WINDOWS/sh-elf (target files, the same for both compilers),
-	# the C headers after them (their <cstdlib>... include the C headers with #include_next)
-	JO_CXX_INCLUDES = -I"$(COMPILER_DIR)/WINDOWS/sh-elf/include/c++/16.2.0" \
-		-I"$(COMPILER_DIR)/WINDOWS/sh-elf/include/c++/16.2.0/sh-elf" -idirafter "$(COMPILER_DIR)/WINDOWS/sh-elf/include"
+	# the C headers after them (their <cstdlib>... include the C headers with #include_next). System headers
+	# (-isystem), as on Windows: the warnings of the game only, not those of the library
+	JO_CXX_INCLUDES = -isystem "$(COMPILER_DIR)/WINDOWS/sh-elf/include/c++/16.2.0" \
+		-isystem "$(COMPILER_DIR)/WINDOWS/sh-elf/include/c++/16.2.0/sh-elf" -idirafter "$(COMPILER_DIR)/WINDOWS/sh-elf/include"
 	JO_CXX_LIBS = "$(COMPILER_DIR)/WINDOWS/sh-elf/lib/libstdc++.a"
 	# The C library (newlib) of Compiler/WINDOWS/sh-elf too
 	LIBS += -L"$(COMPILER_DIR)/WINDOWS/sh-elf/lib"
@@ -521,7 +542,8 @@ IPOBJ    = $(TARGET:.elf=.ip.o)
 IPFLAGS  = -DJO_IP_TITLE="\"$(JO_GAME_TITLE)\"" -DJO_IP_VERSION="\"$(JO_GAME_VERSION)\"" \
 	-DJO_IP_RELEASE_DATE="\"$(JO_GAME_RELEASE_DATE)\"" -DJO_IP_MAKER_ID="\"$(JO_GAME_MAKER_ID)\"" \
 	-DJO_IP_PRODUCT_NUMBER="\"$(JO_GAME_PRODUCT_NUMBER)\"" -DJO_IP_PERIPHERALS="\"$(JO_GAME_PERIPHERALS)\""
-LDFILE   = $(CMNDIR)/jo.linker
+# (a game can give its own linker script: LDFILE = my.linker in its makefile, before the include of this one)
+LDFILE   ?= $(CMNDIR)/jo.linker
 
 MKISOFS_FLAGS=-quiet -sysid "SEGA SATURN" -volid "SaturnApp" -volset "SaturnApp" \
 	-publisher "SEGA ENTERPRISES, LTD." -preparer "SEGA ENTERPRISES, LTD." -appid "SaturnApp" \
@@ -580,7 +602,18 @@ $(IPFILE): $(IPSRC) $(IPTEMPLATE) $(MAKEFILE)
 	$(CC) -m2 -c $(IPFLAGS) -Wa,-I$(CMNDIR) $(IPSRC) -o $(IPOBJ)
 	$(CONV) -O binary $(IPOBJ) $(IPFILE)
 
+# The names of the CD longer than 12 characters (see jo/fs.h): written on the disc, but never found by the engine. Only
+# functions of make, the same on every system: a name spelled one character a word, its 13th word means too long
+JO_FS_NAME_TOO_LONG_WORD = 13
+JO_FS_NAME_CHARACTERS = A B C D E F G H I J K L M N O P Q R S T U V W X Y Z a b c d e f g h i j k l m n o p q r s t u v w x y z \
+	0 1 2 3 4 5 6 7 8 9 . _ -
+jo_fs_spell = $(if $2,$(call jo_fs_spell,$(subst $(firstword $2),$(firstword $2) ,$1),$(wordlist 2,$(words $2),$2)),$1)
+jo_fs_tree = $(foreach f,$(wildcard $1/*),$(call jo_fs_tree,$f) $f)
+JO_FS_LONG_NAMES = $(strip $(foreach f,$(call jo_fs_tree,$(ASSETS_DIR)),\
+	$(if $(word $(JO_FS_NAME_TOO_LONG_WORD),$(call jo_fs_spell,$(notdir $f),$(JO_FS_NAME_CHARACTERS))),$(notdir $f))))
+
 $(TARGET2): $(TARGET1) $(IPFILE)
+	$(if $(JO_FS_LONG_NAMES),$(warning More than 12 characters, never found by jo_fs_read_file(): $(JO_FS_LONG_NAMES)))
 	$(CONV) -O binary $(TARGET) cd/0.bin
 	$(MKISOFS) $(MKISOFS_SORT) $(MKISOFS_FLAGS)
 

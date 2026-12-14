@@ -300,9 +300,604 @@ static void             t_morph_more(void)
         jo_3d_free_model(model);
 }
 
+/** @brief A string written by jo_sprintf() is the one expected
+ *  @return true if they are the same
+ */
+static bool             t_same_text(const char * const a, const char * const b)
+{
+    int                 i;
+
+    for (i = 0; a[i] != '\0' && a[i] == b[i]; ++i)
+        ;
+    return (a[i] == b[i]);
+}
+
+/** @brief A map of 4 x 2 tiles of 8 x 8 pixels, 3 tiles, one layer with its attributes (see jo_tilemap_load_from_memory()) */
+# define T_MAP_WIDTH            (4)
+# define T_MAP_HEIGHT           (2)
+# define T_MAP_LAYERS_AT        (48)
+# define T_MAP_TILES_AT         (T_MAP_LAYERS_AT + 32)
+# define T_MAP_ATTRIBUTES_AT    (T_MAP_TILES_AT + T_MAP_WIDTH * T_MAP_HEIGHT * 2)
+# define T_MAP_SIZE             (T_MAP_ATTRIBUTES_AT + T_MAP_WIDTH * T_MAP_HEIGHT)
+
+static void             t_put_u32(unsigned char * const p, const unsigned int v)
+{
+    p[0] = (unsigned char)(v >> 24);
+    p[1] = (unsigned char)(v >> 16);
+    p[2] = (unsigned char)(v >> 8);
+    p[3] = (unsigned char)v;
+}
+
+/** @brief The map of 16 colors (see t_map_16_colors()) */
+# define T_MAP16_WIDTH          (40)
+# define T_MAP16_HEIGHT         (28)
+# define T_MAP16_TILES          (5)
+# define T_MAP16_PALETTES       (4)
+# define T_MAP16_COLORS         (T_MAP16_PALETTES * 16 - 1)
+# define T_MAP16_COLORS_AT      (48)
+# define T_MAP16_TILES_AT       ((T_MAP16_COLORS_AT + T_MAP16_COLORS * 2 + 3) & ~3)
+# define T_MAP16_TILE_BYTES     (32)
+# define T_MAP16_PALETTES_AT    (T_MAP16_TILES_AT + T_MAP16_TILES * T_MAP16_TILE_BYTES)
+# define T_MAP16_LAYERS_AT      ((T_MAP16_PALETTES_AT + T_MAP16_TILES + 3) & ~3)
+# define T_MAP16_LAYER_AT       (T_MAP16_LAYERS_AT + 32)
+# define T_MAP16_SIZE           (T_MAP16_LAYER_AT + T_MAP16_WIDTH * T_MAP16_HEIGHT * 2)
+
+/** @brief The color index of a pixel of the tiles of the map of 16 colors: 1 to 8 on the top half, 8 to 15 below */
+static int              t_map16_pixel(const int x, const int y)
+{
+    return (1 + x + (y >= 4 ? 7 : 0));
+}
+
+unsigned int            t_map_16_colors(unsigned char ** const data)
+{
+    static unsigned char map[T_MAP16_SIZE] __attribute__((aligned(4)));
+    jo_color            color;
+    int                 p;
+    int                 i;
+    int                 x;
+    int                 y;
+
+    for (i = 0; i < T_MAP16_SIZE; ++i)
+        map[i] = 0;
+    t_put_u32(map, 0x4A544D31);
+    map[4] = 8;
+    map[5] = 1;
+    map[7] = 2;
+    map[9] = T_MAP16_WIDTH;
+    map[11] = T_MAP16_HEIGHT;
+    map[13] = T_MAP16_TILES;
+    map[15] = T_MAP16_COLORS;
+    t_put_u32(map + 16, T_MAP16_COLORS_AT);
+    t_put_u32(map + 20, T_MAP16_TILES_AT);
+    t_put_u32(map + 24, T_MAP16_LAYERS_AT);
+    t_put_u32(map + 28, T_MAP16_SIZE);
+    t_put_u32(map + 36, T_MAP16_PALETTES_AT);
+    // (the palette 0 red, 1 green, 2 blue, 3 grey: from dark to light)
+    for (p = 0; p < T_MAP16_PALETTES; ++p)
+        for (i = 1; i < 16; ++i)
+        {
+            color = JO_COLOR_RGB(p == 0 || p == 3 ? i * 17 : 0, p == 1 || p == 3 ? i * 17 : 0, p == 2 || p == 3 ? i * 17 : 0);
+            map[T_MAP16_COLORS_AT + (p * 16 + i - 1) * 2] = (unsigned char)(color >> 8);
+            map[T_MAP16_COLORS_AT + (p * 16 + i - 1) * 2 + 1] = (unsigned char)color;
+        }
+    for (i = 1; i < T_MAP16_TILES; ++i)
+    {
+        for (y = 0; y < 8; ++y)
+            for (x = 0; x < 8; x += 2)
+                map[T_MAP16_TILES_AT + i * T_MAP16_TILE_BYTES + y * 4 + x / 2] = (unsigned char)((t_map16_pixel(x, y) << 4) | t_map16_pixel(x + 1, y));
+        map[T_MAP16_PALETTES_AT + i] = (unsigned char)(i - 1);
+    }
+    map[T_MAP16_LAYERS_AT] = 'L';
+    t_put_u32(map + T_MAP16_LAYERS_AT + 16, T_MAP16_LAYER_AT);
+    for (y = 1; y < T_MAP16_HEIGHT; ++y)
+        for (x = 0; x < T_MAP16_WIDTH; ++x)
+            map[T_MAP16_LAYER_AT + (y * T_MAP16_WIDTH + x) * 2 + 1] = (unsigned char)(1 + (x / 2 + y / 2) % 4);
+    *data = map;
+    return (T_MAP16_SIZE);
+}
+
+/** @brief The tiles of 16 colors and the modes of the color RAM */
+static void             t_colors(void)
+{
+    unsigned char       *data;
+    unsigned int        size;
+    jo_tilemap          map;
+    jo_tilemap_layer    view;
+    jo_scroll_screen    screens;
+    jo_palette          p;
+    jo_palette          more;
+    jo_color            text_color;
+    int                 created;
+
+    jt_group("colors.tilemap_16");
+    screens = jo_get_displayed_screens();
+    size = t_map_16_colors(&data);
+    JT_TRUE(jo_tilemap_load_from_memory(data, size, &map));
+    if (map.data != JO_NULL)
+    {
+        JT_TRUE(map.tile_palettes != JO_NULL);
+        JT_EQ(map.tile_palettes[3], 2);
+        JT_TRUE(jo_tilemap_show_layer(&map, 0, JO_NBG3_SCREEN, false, &view));
+        JT_EQ(view.cell_characters, 1);
+        JT_EQ(view.tile_characters, 1);
+        // (the tile 2 at (2, 1), its palette 1; the first row without tile)
+        JT_EQ(view.vram_map[64 + 2], view.first_cell + 2 + (1 << 12));
+        JT_EQ(view.vram_map[2], view.first_cell);
+        JT_EQ(jo_tilemap_get_tile(&map, 0, 2 * 8, 8), 2);
+        JT_TRUE(jo_get_displayed_screens() & JO_NBG3_SCREEN);
+        jo_tilemap_hide_layer(&view);
+        JT_EQ(jo_get_displayed_screens(), screens & ~JO_NBG3_SCREEN);
+        jo_palette_free_from(map.palette.id);
+        jo_tilemap_free(&map);
+    }
+
+    jt_group("colors.color_ram");
+    JT_EQ(jo_vdp2_get_color_ram_mode(), JO_VDP2_COLOR_RAM_2048);
+    text_color = jo_get_palette_register(1);
+    jo_create_palette(&p);
+    if (p.data == JO_NULL)
+        return;
+    p.data[0] = JO_COLOR_RGB(255, 128, 8);
+    if (p.id >= JO_PALETTE_MAX / 2)
+    {
+        JT_TRUE(!jo_vdp2_set_color_ram_mode(JO_VDP2_COLOR_RAM_1024_24_BITS));
+        JT_EQ(jo_vdp2_get_color_ram_mode(), JO_VDP2_COLOR_RAM_2048);
+        jo_palette_free_from(p.id);
+        return;
+    }
+    JT_TRUE(jo_vdp2_set_color_ram_mode(JO_VDP2_COLOR_RAM_1024_24_BITS));
+    JT_EQ(jo_vdp2_get_color_ram_mode(), JO_VDP2_COLOR_RAM_1024_24_BITS);
+    JT_TRUE(((volatile unsigned int *)JO_VDP2_CRAM)[p.id * 256 + 1] == (0x80000000 | JO_COLOR_24_BITS(255, 132, 8)));
+    jo_palette_set_color_24_bits(&p, 2, 10, 20, 30);
+    JT_TRUE(((volatile unsigned int *)JO_VDP2_CRAM)[p.id * 256 + 2] == JO_COLOR_24_BITS(10, 20, 30));
+    JT_TRUE(!jo_vdp2_enable_blur(JO_NBG1_SCREEN));
+    JT_TRUE(jo_vdp2_set_color_ram_mode(JO_VDP2_COLOR_RAM_2048));
+    JT_EQ(p.data[0], JO_COLOR_RGB(255, 128, 8));
+    JT_EQ(p.data[1], (3 << 10) | (2 << 5) | 1);
+    JT_EQ(jo_get_palette_register(1), text_color);
+    // (1024 colors: 4 palettes at most, the next one refused)
+    JT_TRUE(jo_vdp2_set_color_ram_mode(JO_VDP2_COLOR_RAM_1024));
+    jt_expect_errors(true);
+    for (created = 0; created < JO_PALETTE_MAX; ++created)
+    {
+        jo_create_palette(&more);
+        if (more.data == JO_NULL)
+            break;
+        JT_TRUE(more.id < JO_PALETTE_MAX / 2);
+    }
+    jt_expect_errors(false);
+    JT_EQ(created, JO_PALETTE_MAX / 2 - 1 - p.id);
+    JT_TRUE(jo_vdp2_set_color_ram_mode(JO_VDP2_COLOR_RAM_2048));
+    if (jo_vdp2_enable_blur(JO_NBG1_SCREEN))
+    {
+        JT_TRUE(!jo_vdp2_set_color_ram_mode(JO_VDP2_COLOR_RAM_1024));
+        jo_vdp2_disable_blur();
+    }
+    JT_EQ(jo_vdp2_get_color_ram_mode(), JO_VDP2_COLOR_RAM_2048);
+    jo_palette_free_from(p.id);
+    jo_create_palette(&more);
+    JT_EQ(more.id, p.id);
+    jo_palette_free_from(p.id);
+}
+
+/** @brief Bump mapping: a material of 2 entries (facing out, facing to the right) on a quad facing the light */
+# define T_BUMP_SIZE            (8)
+# define T_BUMP_FILE            (12 + 2 * 12 + T_BUMP_SIZE * T_BUMP_SIZE)
+
+static void             t_bump(void)
+{
+    static unsigned char file[T_BUMP_FILE];
+    static jo_vertice   quad[] = JO_3D_PLANE_VERTICES(16);
+    jo_bump_material    material;
+    jo_bump_material    flat;
+    jo_bump_mesh        bump;
+    jo_3d_mesh          *mesh;
+    jo_vector_fixed     light;
+    jo_vector_fixed     eye;
+    volatile unsigned short *colors;
+    int                 i;
+
+    jt_group("bump");
+    for (i = 0; i < T_BUMP_FILE; ++i)
+        file[i] = 0;
+    t_put_u32(file, 0x4A424D31);
+    file[5] = T_BUMP_SIZE;
+    file[7] = T_BUMP_SIZE;
+    file[8] = 2;
+    for (i = 0; i < 2; ++i)
+    {
+        file[12 + i * 12] = 200;
+        file[12 + i * 12 + 1] = 200;
+        file[12 + i * 12 + 2] = 200;
+    }
+    // (entry 1: out of the surface (0, 0, 1); entry 2: to the right (1, 0, 0))
+    file[12 + 8] = 0x40;
+    file[12 + 12 + 4] = 0x40;
+    for (i = 0; i < T_BUMP_SIZE * T_BUMP_SIZE; ++i)
+        file[12 + 2 * 12 + i] = (unsigned char)(1 + (i & 1));
+    JT_TRUE(jo_bump_load_from_memory(&material, file, T_BUMP_FILE));
+    JT_EQ(material.count, 2);
+    JT_EQ(material.bank_colors, 64);
+    JT_EQ(material.normal[0][2], JO_BUMP_NORMAL_ONE);
+    JT_EQ(material.normal[1][0], JO_BUMP_NORMAL_ONE);
+    jo_bump_material_flatten(&flat, &material);
+    JT_EQ(flat.normal[1][0], 0);
+    JT_EQ(flat.normal[1][2], JO_BUMP_NORMAL_ONE);
+    JT_EQ(flat.color[1][0], material.color[1][0]);
+    jo_3d_turn_quads_inside_out(quad, 1);
+    JT_EQ(quad[0].x, 16);
+    JT_EQ(quad[1].x, -16);
+    JT_EQ(quad[2].x, -16);
+    JT_EQ(quad[2].y, 16);
+    jo_3d_turn_quads_inside_out(quad, 1);
+    JT_EQ(quad[0].x, -16);
+    mesh = jo_3d_create_mesh_from_vertices(1, quad);
+    if (mesh == JO_NULL || material.sprite_id < 0)
+        return;
+    JT_TRUE(jo_bump_mesh_create(&bump, mesh, &material));
+    jo_3d_push_matrix();
+    {
+        // (the quad faces -Z: the light toward -Z lights the entry facing out, not the one facing to the right)
+        jo_3d_get_light_and_eye_in_object(&light, &eye);
+        jo_3d_light_fixed(0, 0, -JO_FIXED_1);
+        jo_bump_set_light(64, 192, 0, 4);
+        jo_bump_mesh_light(&bump);
+        colors = (volatile unsigned short *)JO_VDP2_CRAM + bump.first_palette * 256;
+        JT_TRUE(JO_COLOR_SATURN_GET_R(colors[1]) > JO_COLOR_SATURN_GET_R(colors[2]));
+        JT_EQ(mesh->data.attributes[0].color, bump.first_palette * 256);
+        JT_EQ(mesh->data.attributes[0].draw_mode & JO_VDP1_COLOR_MODE_MASK, JO_VDP1_COLOR_MODE_64_BANK);
+        jo_3d_light_fixed(light.x, light.y, light.z);
+        jo_bump_set_light(64, 224, 96, 4);
+    }
+    jo_3d_pop_matrix();
+    jo_palette_free_from(bump.first_palette);
+    jo_bump_mesh_free(&bump);
+    jo_3d_free_mesh(mesh);
+    jo_sprite_free_from(material.sprite_id);
+}
+
+#ifdef JO_COMPILE_WITH_3D_STEREO_SUPPORT
+
+/** @brief Stereoscopy: the copies of a texture tinted for each eye (red for the left eye, cyan for the right eye, brighter:
+ *  c + c (31 - c) / 32),
+ *  everything given back by jo_3d_stereo_disable() */
+# define T_STEREO_WIDTH         (8)
+# define T_STEREO_RED           (10)
+# define T_STEREO_GREEN         (20)
+# define T_STEREO_BLUE          (30)
+# define T_STEREO_COMPONENT_MAX (31)
+# define T_STEREO_RED_SEEN      (16)
+# define T_STEREO_GREEN_SEEN    (26)
+# define T_STEREO_BLUE_SEEN     (30)
+
+static void             t_stereo(void)
+{
+    static jo_color     pixels[T_STEREO_WIDTH];
+    jo_img              img;
+    int                 id;
+    int                 reserve;
+    unsigned int        span;
+    volatile jo_color   *texture;
+    int                 i;
+
+    jt_group("stereo");
+    for (i = 0; i < T_STEREO_WIDTH; ++i)
+        pixels[i] = JO_COLOR_SATURN_RGB(T_STEREO_RED, T_STEREO_GREEN, T_STEREO_BLUE);
+    img.width = T_STEREO_WIDTH;
+    img.height = 1;
+    img.data = pixels;
+    id = jo_sprite_add(&img);
+    if (id < 0)
+        return;
+    if (jo_3d_stereo_enable(JO_3D_STEREO_COLOR))
+    {
+        reserve = jo_get_last_sprite_id();
+        JT_EQ(reserve, id + 1);
+        JT_TRUE(jo_3d_stereo_is_enabled());
+        span = __jo_sprite_def[reserve].adr - JO_DIV_BY_8(JO_VDP1_TEXTURE_DEF_BASE_ADDRESS);
+        texture = (volatile jo_color *)(JO_VDP1_VRAM + JO_MULT_BY_8(__jo_sprite_def[id].adr));
+        JT_EQ(texture[JO_MULT_BY_4(span)], JO_COLOR_SATURN_RGB(0, T_STEREO_GREEN_SEEN, T_STEREO_BLUE_SEEN));
+        JT_EQ(texture[JO_MULT_BY_8(span)], JO_COLOR_SATURN_RGB(T_STEREO_RED_SEEN, 0, 0));
+        jo_3d_stereo_set_glasses(JO_3D_STEREO_GREEN_MAGENTA);
+        JT_EQ(texture[JO_MULT_BY_4(span)], JO_COLOR_SATURN_RGB(T_STEREO_RED_SEEN, 0, T_STEREO_BLUE_SEEN));
+        JT_EQ(texture[JO_MULT_BY_8(span)], JO_COLOR_SATURN_RGB(0, T_STEREO_GREEN_SEEN, 0));
+        jo_3d_stereo_set_glasses(JO_3D_STEREO_RED_GREEN);
+        JT_EQ(texture[JO_MULT_BY_4(span)], JO_COLOR_SATURN_RGB(0, T_STEREO_GREEN_SEEN, 0));
+        JT_EQ(texture[JO_MULT_BY_8(span)], JO_COLOR_SATURN_RGB(T_STEREO_RED_SEEN, 0, 0));
+        jo_3d_stereo_set_glasses(JO_3D_STEREO_RED_CYAN);
+        jo_3d_stereo_set_colors(JO_3D_STEREO_GRAY);
+        JT_EQ(texture[JO_MULT_BY_4(span)] & T_STEREO_COMPONENT_MAX, 0);
+        jo_3d_stereo_disable();
+    }
+    JT_TRUE(!jo_3d_stereo_is_enabled());
+    JT_EQ(jo_get_last_sprite_id(), id);
+    jo_sprite_free_from(id);
+}
+
+#endif
+
+/** @brief Smooth environment map: the normal at the points of a square (welded, the mean of its polygon: its normal), the
+ *  colors of the cells of a picture of one color, the polygon drawn without texture */
+# define T_ENV_TILES            (2)
+# define T_ENV_SIZE             (16)
+# define T_ENV_RED              (20)
+# define T_ENV_GREEN            (10)
+# define T_ENV_BLUE             (5)
+# define T_ENV_ROUNDING         (2)
+/** @brief A torus: its points shared, its normals of length 1 pointing away from the ring (the middle of the tube) */
+# define T_TORUS_RADIUS         (40)
+# define T_TORUS_TUBE           (15)
+# define T_TORUS_SEGMENTS       (12)
+# define T_TORUS_SIDES          (8)
+
+static void             t_environment_smooth(void)
+{
+    static jo_vertice   quad[] = JO_3D_PLANE_VERTICES(T_ENV_SIZE);
+    static jo_color     pixels[T_ENV_SIZE * T_ENV_SIZE];
+    jo_img              img;
+    jo_3d_mesh          *mesh;
+    int                 first;
+    int                 i;
+
+    jt_group("environment smooth");
+    for (i = 0; i < T_ENV_SIZE * T_ENV_SIZE; ++i)
+        pixels[i] = JO_COLOR_SATURN_RGB(T_ENV_RED, T_ENV_GREEN, T_ENV_BLUE);
+    img.width = T_ENV_SIZE;
+    img.height = T_ENV_SIZE;
+    img.data = pixels;
+    first = jo_sprite_add(&img);
+    mesh = jo_3d_create_mesh_from_vertices(1, quad);
+    if (first < 0 || mesh == JO_NULL)
+        return;
+    JT_TRUE(!jo_3d_set_mesh_environment_smooth(mesh, true));
+    JT_TRUE(jo_3d_set_mesh_environment(mesh, first, T_ENV_TILES));
+    JT_TRUE(jo_3d_set_mesh_polygon_environment(mesh, 0));
+    JT_TRUE(jo_3d_set_mesh_environment_smooth(mesh, true));
+    JT_NEAR(JO_ABS(mesh->data.polygons[0].normal.z), JO_FIXED_1, T_ENV_ROUNDING);
+    JT_TRUE(jo_3d_set_mesh_environment_smooth(mesh, false));
+    JT_TRUE(!jo_3d_set_mesh_environment_live(mesh, true) || jo_3d_set_mesh_environment_live(mesh, false));
+    jo_3d_free_mesh(mesh);
+    mesh = jo_3d_create_torus(T_TORUS_RADIUS, T_TORUS_TUBE, T_TORUS_SEGMENTS, T_TORUS_SIDES);
+    JT_TRUE(mesh != JO_NULL);
+    if (mesh != JO_NULL)
+    {
+        const jo_3d_polygon         *p;
+        const jo_pos3D_fixed        *a;
+        jo_vector_fixed             ring;
+        jo_fixed                    length;
+        jo_fixed                    outward;
+        int                         bad;
+
+        JT_EQ(mesh->data.point_count, T_TORUS_SEGMENTS * T_TORUS_SIDES);
+        JT_EQ(mesh->data.polygon_count, T_TORUS_SEGMENTS * T_TORUS_SIDES);
+        bad = 0;
+        for (i = 0; i < (int)mesh->data.polygon_count; ++i)
+        {
+            p = &mesh->data.polygons[i];
+            a = &mesh->data.points[p->vertices[0]];
+            // (the first point: on the tube, the normal points away from the middle of the tube near it)
+            ring.x = a->x;
+            ring.y = 0;
+            ring.z = a->z;
+            length = jo_vector_fixed_length(&ring);
+            ring.x = a->x - jo_fixed_div(jo_fixed_mult(ring.x, JO_INT_TO_FIXED(T_TORUS_RADIUS)), length);
+            ring.z = a->z - jo_fixed_div(jo_fixed_mult(ring.z, JO_INT_TO_FIXED(T_TORUS_RADIUS)), length);
+            outward = jo_fixed_mult(p->normal.x, ring.x) + jo_fixed_mult(p->normal.y, a->y) + jo_fixed_mult(p->normal.z, ring.z);
+            if (JO_ABS(jo_vector_fixed_length((const jo_vector_fixed *)&p->normal) - JO_FIXED_1) > T_ENV_ROUNDING * T_ENV_ROUNDING ||
+                outward <= 0)
+                ++bad;
+        }
+        JT_EQ(bad, 0);
+        JT_TRUE(!jo_3d_set_mesh_all_polygons_environment(mesh));
+        JT_TRUE(jo_3d_set_mesh_environment(mesh, first, T_ENV_TILES));
+        JT_TRUE(jo_3d_set_mesh_all_polygons_environment(mesh));
+        JT_EQ(mesh->data.attributes[mesh->data.polygon_count - 1].texture_id, mesh->data.attributes[0].texture_id);
+        JT_TRUE((mesh->data.attributes[mesh->data.polygon_count - 1].sort & JO_3D_USE_TEXTURE) != 0);
+        jo_3d_free_mesh(mesh);
+    }
+    jo_sprite_free_from(first);
+}
+
+/** @brief The points of the community (CD file names, palettes freed, tiles changed, jo_fixed written) */
+static void             t_community(void)
+{
+    static unsigned char map_data[T_MAP_SIZE] __attribute__((aligned(4)));
+    char                text[32];
+    jo_palette          p1;
+    jo_palette          p2;
+    jo_palette          p3;
+    jo_tilemap          map;
+    int                 first;
+    int                 i;
+
+    jt_group("community.printf_fixed");
+    jo_sprintf(text, "%k", JO_FIXED_1_DIV_2);
+    JT_TRUE(t_same_text(text, "0.500"));
+    jo_sprintf(text, "%.1k", -jo_int2fixed(12) - JO_FIXED_1_DIV_2);
+    JT_TRUE(t_same_text(text, "-12.5"));
+    jo_sprintf(text, "%.0k", jo_int2fixed(2) + JO_FIXED_1_DIV_2);
+    JT_TRUE(t_same_text(text, "3"));
+    jo_sprintf(text, "%+.2k", JO_FIXED_1 / 3);
+    JT_TRUE(t_same_text(text, "+0.33"));
+    jo_sprintf(text, "[%8.2k]", jo_int2fixed(-1) / 4);
+    JT_TRUE(t_same_text(text, "[   -0.25]"));
+    jo_sprintf(text, "%.9k|%d", JO_FIXED_1, 7);
+    JT_TRUE(t_same_text(text, "1.00000|7"));
+    jo_sprintf(text, "%k", JO_FIXED_1 - 1);
+    JT_TRUE(t_same_text(text, "1.000"));
+
+    jt_group("community.fs_names");
+    JT_TRUE(jo_fs_file_exists("test.txt"));
+    JT_TRUE(jo_fs_file_exists("Test.Txt"));
+
+    jt_group("community.palettes");
+    jo_create_palette(&p1);
+    jo_create_palette(&p2);
+    JT_TRUE(p1.id >= 0 && p2.id == p1.id + 1);
+    jo_palette_free_from(p1.id);
+    jo_create_palette(&p3);
+    JT_EQ(p3.id, p1.id);
+    JT_TRUE(p3.data == p1.data);
+    jo_palette_free_from(p3.id);
+
+    jt_group("community.tilemap");
+    for (i = 0; i < T_MAP_SIZE; ++i)
+        map_data[i] = 0;
+    t_put_u32(map_data, 0x4A544D31);
+    map_data[4] = 8;
+    map_data[5] = 1;
+    map_data[9] = T_MAP_WIDTH;
+    map_data[11] = T_MAP_HEIGHT;
+    map_data[13] = 3;
+    t_put_u32(map_data + 16, T_MAP_LAYERS_AT);
+    t_put_u32(map_data + 20, T_MAP_TILES_AT);
+    t_put_u32(map_data + 24, T_MAP_LAYERS_AT);
+    t_put_u32(map_data + 28, T_MAP_SIZE);
+    map_data[T_MAP_LAYERS_AT] = 'L';
+    t_put_u32(map_data + T_MAP_LAYERS_AT + 16, T_MAP_TILES_AT);
+    t_put_u32(map_data + T_MAP_LAYERS_AT + 20, T_MAP_ATTRIBUTES_AT);
+    first = -1;
+    JT_TRUE(jo_tilemap_load_from_memory(map_data, T_MAP_SIZE, &map));
+    if (map.data != JO_NULL)
+    {
+        first = map.palette.id;
+        JT_EQ(jo_tilemap_get_tile(&map, 0, 9, 9), 0);
+        JT_TRUE(jo_tilemap_set_tile(&map, 0, 9, 9, 2, JO_NULL));
+        JT_EQ(jo_tilemap_get_tile(&map, 0, 9, 9), 2);
+        JT_EQ(jo_tilemap_get_tile(&map, 0, 1, 1), 0);
+        JT_TRUE(!jo_tilemap_set_tile(&map, 0, 9, 9, 3, JO_NULL));
+        JT_TRUE(!jo_tilemap_set_tile(&map, 0, T_MAP_WIDTH * 8, 0, 1, JO_NULL));
+        JT_TRUE(jo_tilemap_set_attribute(&map, 0, 25, 1, 7));
+        JT_EQ(jo_tilemap_get_attribute(&map, 0, 25, 1), 7);
+        JT_EQ(jo_tilemap_get_attribute(&map, 0, 25, 9), 0);
+        jo_tilemap_free(&map);
+    }
+    if (first >= 0)
+        jo_palette_free_from(first);
+}
+
+#ifdef JO_COMPILE_WITH_LOG_SUPPORT
+
+/** @brief The log lines: more lines than kept (the oldest ones replaced), a format, lines split, a line cut */
+# define T_LOG_WRITTEN          (JO_LOG_LINES + 3)
+
+static void             t_log(void)
+{
+    char                expected[JO_LOG_LINE_SIZE];
+    const char          *line;
+    int                 i;
+
+    jt_group("log");
+    jo_log_clear();
+    JT_TRUE(jo_log_get_line(0) == JO_NULL);
+    for (i = 0; i < T_LOG_WRITTEN; ++i)
+        jo_log("line %d", i);
+    for (i = 0; i < JO_LOG_LINES; ++i)
+    {
+        jo_sprintf(expected, "line %d", T_LOG_WRITTEN - 1 - i);
+        line = jo_log_get_line(i);
+        JT_TRUE(line != JO_NULL && jo_strcmp(line, expected) == 0);
+    }
+    JT_TRUE(jo_log_get_line(JO_LOG_LINES) == JO_NULL);
+    JT_TRUE(jo_log_get_line(-1) == JO_NULL);
+    jo_log("a %k\nb\n", JO_FIXED_1 + JO_FIXED_1 / 2);
+    line = jo_log_get_line(1);
+    JT_TRUE(line != JO_NULL && jo_strcmp(line, "a 1.500") == 0);
+    line = jo_log_get_line(0);
+    JT_TRUE(line != JO_NULL && jo_strcmp(line, "b") == 0);
+    jo_log("%080d", 1);
+    line = jo_log_get_line(0);
+    JT_TRUE(line != JO_NULL && jo_strlen(line) == JO_LOG_LINE_SIZE - 1);
+    jo_log_clear();
+    JT_TRUE(jo_log_get_line(0) == JO_NULL);
+}
+
+#endif
+
+#ifdef JO_COMPILE_WITH_AUDIO_SUPPORT
+/** @brief The sampling rate at random: in its range, 44100 for a sound without rate, the same rate without a range */
+static void             t_audio_more(void)
+{
+#ifdef JO_COMPILE_WITH_AUDIO_DSP_SUPPORT
+    jo_audio_reverb_response    response;
+#endif
+    jo_sound            sound;
+    unsigned int        rate;
+    bool                in_range;
+    bool                lower;
+    bool                higher;
+    int                 i;
+
+    jt_group("audio_more");
+    jo_memset(&sound, 0, sizeof(sound));
+    JT_EQ(jo_audio_random_sample_rate(&sound, 0), JO_SCSP_BASE_SAMPLING_RATE);
+    sound.sample_rate = 22050;
+    JT_EQ(jo_audio_random_sample_rate(&sound, 0), 22050);
+    in_range = true;
+    lower = false;
+    higher = false;
+    for (i = 0; i < 200; ++i)
+    {
+        rate = jo_audio_random_sample_rate(&sound, 10);
+        in_range = in_range && rate >= 19845 && rate <= 24255;
+        lower = lower || rate < 22050;
+        higher = higher || rate > 22050;
+    }
+    JT_TRUE(in_range && lower && higher);
+    rate = jo_audio_random_sample_rate(&sound, 500);
+    JT_TRUE(rate >= 220 && rate <= 43879);
+#ifdef JO_COMPILE_WITH_AUDIO_DSP_SUPPORT
+    JT_TRUE(jo_audio_reverb_presets[JO_AUDIO_REVERB_STEEL].decay_ms < jo_audio_reverb_presets[JO_AUDIO_REVERB_HALL].decay_ms);
+    JT_TRUE(jo_audio_reverb_presets[JO_AUDIO_REVERB_HALL].decay_ms < jo_audio_reverb_presets[JO_AUDIO_REVERB_CATHEDRAL].decay_ms);
+    jo_audio_get_reverb_response(&jo_audio_reverb_presets[JO_AUDIO_REVERB_HALL], JO_AUDIO_REVERB_SEND_MAX, &response);
+    JT_EQ(response.bass_decay_ms, 1400);
+    JT_TRUE(response.treble_decay_ms > 100 && response.treble_decay_ms < 1400);
+    JT_TRUE(response.early_ms[0] < response.early_ms[JO_AUDIO_REVERB_EARLY_COUNT - 1] && response.tail_start_ms > response.early_ms[0]);
+    // (the first reflection: 60 / 127 x 0.45, -13.5 dB, and the path of the DSP, -6 dB)
+    JT_TRUE(response.early_db[0] >= -21 && response.early_db[0] <= -17);
+    JT_TRUE(response.tail_db > response.early_db[0]);
+    jo_audio_get_reverb_response(&jo_audio_reverb_presets[JO_AUDIO_REVERB_HALL], 0, &response);
+    JT_TRUE(response.tail_db == JO_AUDIO_REVERB_SILENT_DB && response.early_db[0] == JO_AUDIO_REVERB_SILENT_DB);
+    for (i = 0; i < JO_AUDIO_REVERB_PRESET_COUNT; ++i)
+        jo_audio_set_reverb(&jo_audio_reverb_presets[i]);
+    jo_audio_set_reverb(JO_NULL);
+#endif
+}
+#endif
+
+/** @brief The base 2 logarithm: the powers of 2 exactly, a value between them, the limits */
+static void             t_log2(void)
+{
+    jt_group("fixed_log2");
+    JT_EQ(jo_fixed_log2(JO_FIXED_1), 0);
+    JT_EQ(jo_fixed_log2(2 * JO_FIXED_1), JO_FIXED_1);
+    JT_EQ(jo_fixed_log2(JO_FIXED_1 / 2), -JO_FIXED_1);
+    JT_EQ(jo_fixed_log2(1), -16 * JO_FIXED_1);
+    JT_EQ(jo_fixed_log2(0), JO_FIXED_MIN);
+    JT_EQ(jo_fixed_log2(-JO_FIXED_1), JO_FIXED_MIN);
+    // (log2(3) = 1.5849625: 103872.5 / 65536)
+    JT_TRUE(JO_ABS(jo_fixed_log2(3 * JO_FIXED_1) - 103872) <= 2);
+    // (JO_FIXED_MAX: 32767.99998, log2 = 14.99999)
+    JT_TRUE(JO_ABS(jo_fixed_log2(JO_FIXED_MAX) - (15 * JO_FIXED_1 - 1)) <= 2);
+}
+
 void                    t_more(void)
 {
     t_math_more();
+    t_log2();
+    t_community();
+    t_colors();
+    t_bump();
+    t_environment_smooth();
+#ifdef JO_COMPILE_WITH_3D_STEREO_SUPPORT
+    t_stereo();
+#endif
+#ifdef JO_COMPILE_WITH_LOG_SUPPORT
+    t_log();
+#endif
+#ifdef JO_COMPILE_WITH_AUDIO_SUPPORT
+    t_audio_more();
+#endif
     t_list_more();
     t_gun_more();
     t_morph_more();
