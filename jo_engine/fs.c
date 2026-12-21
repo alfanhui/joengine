@@ -215,7 +215,7 @@
 # define JO_FS_ENTRY_FAD(E)                 ((E)->fad & ~JO_FS_DIRECTORY_FAD_FLAG)
 
 /** @brief Maximum length of a filename */
-# define JO_FS_FILENAME_LENGTH              (12)
+# define JO_FS_FILENAME_LENGTH              (JO_FS_MAX_FILENAME_LENGTH)
 
 typedef struct
 {
@@ -1105,6 +1105,38 @@ bool                            jo_fs_file_exists(const char *const filename)
     return (__jo_fs_get_file_id(filename) >= 0);
 }
 
+int                             jo_fs_get_dir_entry_count(void)
+{
+    // (the CD not read by jo_fs_init(): tried again, as for a file)
+    if (!__jo_fs_ready)
+        jo_fs_try_init();
+    return (__jo_fs_dir_count);
+}
+
+bool                            jo_fs_get_dir_entry(const int index, jo_fs_dir_entry_info * const info)
+{
+    const jo_fs_dir_entry       *entry;
+    register int                i;
+
+#ifdef JO_DEBUG
+    if (info == JO_NULL)
+    {
+        jo_core_error("info is null");
+        return (false);
+    }
+#endif
+    if (index < 0 || index >= jo_fs_get_dir_entry_count())
+        return (false);
+    entry = &__jo_fs_dir[index];
+    // (a name of JO_FS_FILENAME_LENGTH characters is not terminated in the table)
+    for (JO_ZERO(i); i < JO_FS_FILENAME_LENGTH && entry->name[i] != '\0'; ++i)
+        info->name[i] = entry->name[i];
+    info->name[i] = '\0';
+    info->size = entry->size;
+    info->is_directory = (entry->fad & JO_FS_DIRECTORY_FAD_FLAG) != 0;
+    return (true);
+}
+
 #ifdef JO_FS_TRACE
 /* Test: the files opened, in their order (JO_FS_TRACE: the count kept), see jo_fs_trace_name() */
 static short                    __jo_fs_trace[JO_FS_TRACE] __attribute__((used));
@@ -1390,10 +1422,13 @@ void                    jo_fs_wait_background_jobs(void)
     }
 }
 
-bool                    jo_fs_read_file_async_ptr(const char *const filename, jo_fs_async_read_callback callback, int optional_token, void *buf)
+/** @brief Start the read of a file or of a part of it (from sector, size bytes; whole: whole file) in a free background job */
+static bool             jo_fs_background_read(const char *const filename, const unsigned int sector, const unsigned int size, const bool whole,
+                                              jo_fs_async_read_callback callback, int optional_token, void *buf)
 {
     register int        i;
     int			        fid;
+    jo_fs_handle        *handle;
 
 #ifdef JO_DEBUG
     if (callback == JO_NULL)
@@ -1414,14 +1449,27 @@ bool                    jo_fs_read_file_async_ptr(const char *const filename, jo
 #endif
             return (false);
         }
-        if ((__jo_fs_background_jobs[i].handle = __jo_fs_open(fid)) == JO_NULL)
+        if ((handle = (jo_fs_handle *)__jo_fs_open(fid)) == JO_NULL)
         {
 #ifdef JO_DEBUG
             jo_core_error("%s: Too many opened files", filename);
 #endif
             return (false);
         }
-        __jo_fs_background_jobs[i].file_length = __jo_fs_get_file_size(__jo_fs_background_jobs[i].handle);
+        if (!whole)
+        {
+            // (the part: a file of its own that starts at its sector)
+            if (sector >= (unsigned int)handle->sector_count)
+            {
+                __jo_fs_close(handle);
+                return (false);
+            }
+            handle->fad += sector;
+            handle->size = JO_MIN(size, handle->size - sector * JO_SECTOR_SIZE);
+            handle->sector_count = (handle->size + JO_SECTOR_SIZE - 1) / JO_SECTOR_SIZE;
+        }
+        __jo_fs_background_jobs[i].handle = handle;
+        __jo_fs_background_jobs[i].file_length = __jo_fs_get_file_size(handle);
         // (the file and its null character, as a buffer of the caller: the reads stop at the end of the file, see
         // __jo_fs_take_sectors(). Whole sectors before: up to 2 KB more for each file, kept with a sound loaded this way)
         if (buf != JO_NULL)
@@ -1431,7 +1479,7 @@ bool                    jo_fs_read_file_async_ptr(const char *const filename, jo
 #ifdef JO_DEBUG
             jo_core_error("%s: Out of memory", filename);
 #endif
-            __jo_fs_close(__jo_fs_background_jobs[i].handle);
+            __jo_fs_close(handle);
             return (false);
         }
         __jo_fs_background_jobs[i].token = optional_token;
@@ -1445,6 +1493,24 @@ bool                    jo_fs_read_file_async_ptr(const char *const filename, jo
     jo_core_error("%s: Too many background jobs", filename);
 #endif
     return (false);
+}
+
+bool                    jo_fs_read_file_async_ptr(const char *const filename, jo_fs_async_read_callback callback, int optional_token, void *buf)
+{
+    return (jo_fs_background_read(filename, 0, 0, true, callback, optional_token, buf));
+}
+
+bool                    jo_fs_read_part_async_ptr(const char *const filename, const unsigned int sector, const unsigned int size,
+                                                  jo_fs_async_read_callback callback, int optional_token, void *buf)
+{
+#ifdef JO_DEBUG
+    if (buf == JO_NULL)
+    {
+        jo_core_error("%s: no buffer for the part", filename);
+        return (false);
+    }
+#endif
+    return (jo_fs_background_read(filename, sector, size, false, callback, optional_token, buf));
 }
 
 bool			        jo_fs_cd(const char *const sub_dir)
