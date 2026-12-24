@@ -64,6 +64,16 @@ void                        __jo_vdp1_init(void);
 
 /** @brief Sort the commands of the frame and copy them into the VDP1 VRAM (internal usage) */
 void                        __jo_vdp1_end_frame(void);
+
+/** @brief Copy a texture in the VDP1 VRAM with the SCU DMA, finished when the function returns (internal usage)
+ *  @param src Pixels in the high work RAM (the SCU DMA can't read the low work RAM)
+ *  @param dest Address in the VDP1 VRAM
+ *  @param size Bytes
+ *  @return false: nothing copied (not in the high work RAM, or not a multiple of 4 bytes)
+ *  @remarks Master CPU, not from an interrupt. About 5 times faster than the DMA controller of the CPU, and the VDP1 waits
+ *  less: it doesn't draw while its VRAM is written
+ */
+bool                        __jo_vdp1_copy_texture(const void * const src, void * const dest, const unsigned int size);
 /** @brief A frame of the game starts (internal usage, the master CPU after the VBLANK it waited for): the table of the
  *  frame is sent in its last field at the earliest (a frame rate of 2 or more, see __jo_vdp1_end_frame()) */
 void                        __jo_vdp1_frame_start(void);
@@ -92,6 +102,39 @@ void                        __jo_vdp1_wait_previous_table(const unsigned int fra
  *  @return true if the frame displayed changes at this VBLANK
  */
 bool                        __jo_vdp1_displayed_frame_changed(unsigned int * const tag);
+
+/** @brief Number of the last frame given to the VDP1 (internal usage): at the VBLANK where the frame displayed changes (see
+ *  __jo_vdp1_displayed_frame_changed()), the frame drawn from the end of this VBLANK
+ */
+unsigned int                __jo_vdp1_drawn_frame_tag(void);
+
+/** @brief The cells of jo_vdp1_row_span: 8 pixels */
+# define JO_VDP1_SPAN_SHIFT (3)
+
+/** @brief The part of a row that the commands of the off screen window draw in (internal usage): from the cell first to the
+ *  cell before end, end 0: nothing */
+typedef struct
+{
+    unsigned char           first;
+    unsigned char           end;
+}                           jo_vdp1_row_span;
+
+/** @brief Function called when a frame is sent to the VDP1, with the parts of the rows that its off screen window draws in
+ *  (internal usage: the transparency layer copies only them)
+ *  @param tag Number of the frame (see __jo_vdp1_frame_tag())
+ *  @param rows JO_VDP1_OFF_SCREEN_ROWS rows from the top of the frame buffer (valid during the call)
+ *  @remarks Called by the slave CPU when it sends the frame
+ */
+typedef void                (*jo_vdp1_off_screen_drawn)(const unsigned int tag, const jo_vdp1_row_span * const rows);
+
+/** @brief Set the function called with the parts of the off screen window drawn by each frame (internal usage)
+ *  @param drawn Function, JO_NULL: none
+ *  @param left The left of the first cell of the rows (pixels of the frame buffer)
+ */
+void                        __jo_vdp1_set_off_screen_drawn(const jo_vdp1_off_screen_drawn drawn, const int left);
+
+/** @brief Rows of the off screen window (see jo_vdp1_off_screen_drawn) */
+# define JO_VDP1_OFF_SCREEN_ROWS    (256)
 
 /** @brief Allocate a command for the current frame (internal usage)
  *  @param z Depth used to sort the commands (bigger = farther)

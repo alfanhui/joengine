@@ -424,6 +424,13 @@ static void                             jo_vdp1_write_jump(const unsigned int ta
     head->ctrl = JO_VDP1_CMD_SKIP_ASSIGN;
 }
 
+/** @brief A texture is copied by the SCU DMA: the table waiting for its VBLANK is already in the VRAM (see
+ *  __jo_vdp1_copy_texture()) */
+static volatile bool                    __jo_vdp1_texture_copy = false;
+/** @brief Bytes of a texture copied at once by the SCU DMA: the CPUs wait for the bus meanwhile, the VBLANK interrupt is
+ *  taken between 2 pieces (late, the VDP1 misses the change of its frame buffers) */
+# define JO_VDP1_TEXTURE_COPY_PIECE         (8192u)
+
 /** @brief TVMR of the screen mode (without the VBLANK erase) */
 # define JO_VDP1_TVMR_MODE                  (JO_VDP1_HIRES ? JO_VDP1_TVMR_HIRES : 0)
 
@@ -1178,6 +1185,103 @@ static unsigned short                   *jo_vdp1_off_screen_window_last(const jo
     return (result);
 }
 
+/** @brief See __jo_vdp1_set_off_screen_drawn(): the function, the left of the first cell, the parts of the rows of a frame */
+static jo_vdp1_off_screen_drawn         __jo_vdp1_off_screen_function = JO_NULL;
+static int                              __jo_vdp1_off_screen_left = 0;
+static jo_vdp1_row_span                 __jo_vdp1_off_screen_rows[JO_VDP1_OFF_SCREEN_ROWS];
+
+void                                    __jo_vdp1_set_off_screen_drawn(const jo_vdp1_off_screen_drawn drawn, const int left)
+{
+    JO_SHARED(__jo_vdp1_off_screen_left) = left;
+    JO_SHARED(__jo_vdp1_off_screen_function) = drawn;
+}
+
+/** @brief The box of a command of the off screen window added to the parts of the rows drawn (see jo_vdp1_off_screen_drawn)
+ *  @param c Command
+ *  @param w Its window
+ *  @param left The left of the first cell (pixels of the frame buffer)
+ */
+static void                             jo_vdp1_add_off_screen_box(const jo_vdp1_command * const c, const jo_vdp1_window * const w, const int left)
+{
+    const unsigned int                  function = c->ctrl & JO_VDP1_DIRECTION_FUNCTION_MASK;
+    jo_vdp1_row_span                    *row;
+    int                                 x0;
+    int                                 y0;
+    int                                 x1;
+    int                                 y1;
+    int                                 first;
+    int                                 end;
+
+    // (a polygon or a line of the transparent color erases: the clear, the masks)
+    if (function >= JO_VDP1_CMD_POLYGON && c->colr == JO_COLOR_Transparent)
+        return;
+    if (function == JO_VDP1_CMD_DISTORTED_SPRITE || function == JO_VDP1_CMD_POLYGON || function == JO_VDP1_CMD_POLYLINE)
+    {
+        x0 = JO_MIN(JO_MIN(c->xa, c->xb), JO_MIN(c->xc, c->xd)) + w->origin_x;
+        x1 = JO_MAX(JO_MAX(c->xa, c->xb), JO_MAX(c->xc, c->xd)) + w->origin_x;
+        y0 = JO_MIN(JO_MIN(c->ya, c->yb), JO_MIN(c->yc, c->yd)) + w->origin_y;
+        y1 = JO_MAX(JO_MAX(c->ya, c->yb), JO_MAX(c->yc, c->yd)) + w->origin_y;
+        x0 = JO_MAX(x0, w->left);
+        x1 = JO_MIN(x1, w->right);
+        y0 = JO_MAX(y0, w->top);
+        y1 = JO_MIN(y1, w->bottom);
+    }
+    else
+    {
+        // (the other sprites and the lines: the whole window)
+        x0 = w->left;
+        x1 = w->right;
+        y0 = w->top;
+        y1 = w->bottom;
+    }
+    x0 = JO_MAX(x0 - left, 0);
+    x1 -= left;
+    y1 = JO_MIN(y1, JO_VDP1_OFF_SCREEN_ROWS - 1);
+    if (x1 < x0 || y0 < 0)
+        return;
+    first = (int)((unsigned int)x0 >> JO_VDP1_SPAN_SHIFT);
+    end = (int)((unsigned int)x1 >> JO_VDP1_SPAN_SHIFT) + 1;
+    for (row = &__jo_vdp1_off_screen_rows[y0]; y0 <= y1; ++y0, ++row)
+    {
+        if (row->end == 0 || first < row->first)
+            row->first = (unsigned char)first;
+        if (end > row->end)
+            row->end = (unsigned char)end;
+    }
+}
+
+/** @brief Give the parts of the off screen window drawn by a frame (see __jo_vdp1_set_off_screen_drawn())
+ *  @param frame Frame
+ *  @param order Its commands in the order they are sent
+ */
+static void                             jo_vdp1_give_off_screen_rows(const jo_vdp1_frame * const frame, const unsigned short * const order)
+{
+    const jo_vdp1_off_screen_drawn      drawn = JO_SHARED(__jo_vdp1_off_screen_function);
+    const int                           left = JO_SHARED(__jo_vdp1_off_screen_left);
+    unsigned int                        window;
+    unsigned int                        command;
+    unsigned int                        i;
+
+    if (drawn == JO_NULL)
+        return;
+    // (the commands of the slave CPU may still be copied by the DMA)
+    jo_dma_wait();
+    jo_memset(__jo_vdp1_off_screen_rows, 0, sizeof(__jo_vdp1_off_screen_rows));
+    for (i = frame->count; i > 0; --i)
+    {
+        command = order != JO_NULL ? order[i - 1] : i - 1;
+        window = frame->window[command];
+        if (jo_vdp1_is_off_screen_window(frame, window))
+            jo_vdp1_add_off_screen_box(&frame->commands[command],
+                                       window < JO_VDP1_WINDOW_COUNT ? &frame->windows[window] : &frame->window_change_state[window - JO_VDP1_WINDOW_COUNT],
+                                       left);
+        // (the commands of the off screen window are the last ones, see jo_vdp1_off_screen_window_last())
+        else if (order != JO_NULL && !frame->windows_apart)
+            break;
+    }
+    drawn(frame->tag, __jo_vdp1_off_screen_rows);
+}
+
 /** @brief Add a transfer to the indirect table of the SCU DMA (the transfers of consecutive sources are merged)
  *  @param table Table
  *  @param entries Entries of the table (updated)
@@ -1454,6 +1558,7 @@ static void                             jo_vdp1_send_frame(void *argument)
         order = jo_vdp1_group_windows(frame, order, &windows);
     else if (order != JO_NULL && frame->off_screen_apart)
         order = jo_vdp1_off_screen_window_last(frame, order);
+    jo_vdp1_give_off_screen_rows(frame, order);
     jo_profile_end(JO_PROFILE_VDP1_SORT);
     jo_profile_count(JO_PROFILE_VDP1_COMMANDS, n);
     jo_profile_begin(JO_PROFILE_VDP1_WAIT);
@@ -1694,6 +1799,43 @@ int                                     jo_3d_get_auto_depth_limit(void)
     return (__jo_vdp1_auto_zlimit == JO_VDP1_NO_Z_LIMIT ? -1 : JO_FIXED_TO_INT(__jo_vdp1_auto_zlimit));
 }
 
+/** @brief Wait until the slave CPU gave all the frames sent to the SCU DMA */
+static  __jo_force_inline void          jo_vdp1_wait_frames_sent(void)
+{
+#ifdef JO_COMPILE_WITH_DUAL_CPU_SUPPORT
+    while (__jo_vdp1_frames_sent != JO_SHARED(__jo_vdp1_frames_done))
+        ;
+#endif
+}
+
+bool                                    __jo_vdp1_copy_texture(const void * const src, void * const dest, const unsigned int size)
+{
+    unsigned int                        done;
+    unsigned int                        piece;
+
+    if (!JO_IS_PTR_IN_HIGH_WORK_RAM(src) || (((unsigned int)src | (unsigned int)dest | size) & 3) != 0)
+        return (false);
+    jo_vdp1_wait_frames_sent();
+    while (jo_vdp1_dma_busy())
+        ;
+    JO_SHARED(__jo_vdp1_texture_copy) = true;
+    for (JO_ZERO(done); done < size; done += piece)
+    {
+        piece = JO_MIN(size - done, JO_VDP1_TEXTURE_COPY_PIECE);
+        JO_SCU_DMA_ENABLE(JO_VDP1_SCU_DMA_LEVEL) = 0;
+        JO_SCU_DMA_READ(JO_VDP1_SCU_DMA_LEVEL) = JO_SCU_ADDRESS(src) + done;
+        JO_SCU_DMA_WRITE(JO_VDP1_SCU_DMA_LEVEL) = JO_SCU_ADDRESS(dest) + done;
+        JO_SCU_DMA_COUNT(JO_VDP1_SCU_DMA_LEVEL) = piece;
+        JO_SCU_DMA_ADD(JO_VDP1_SCU_DMA_LEVEL) = JO_SCU_DMA_ADD_READ4_WRITE2;
+        JO_SCU_DMA_MODE(JO_VDP1_SCU_DMA_LEVEL) = JO_SCU_DMA_MODE_DIRECT;
+        JO_SCU_DMA_ENABLE(JO_VDP1_SCU_DMA_LEVEL) = JO_SCU_DMA_ENABLE_START;
+        while (jo_vdp1_dma_busy())
+            ;
+    }
+    JO_SHARED(__jo_vdp1_texture_copy) = false;
+    return (true);
+}
+
 void                                    __jo_vdp1_frame_start(void)
 {
     JO_SHARED(__jo_vdp1_frame_field) = JO_SHARED(__jo_vdp1_vblank_fields);
@@ -1709,10 +1851,7 @@ void                                    __jo_vdp1_end_frame(void)
     if (__jo_vdp1_erase_measure &&
         JO_SHARED(__jo_vdp1_vblank_fields) - __jo_vdp1_erase_measure_field >= JO_VDP1_VBLANK_ERASE_DELAY)
     {
-#ifdef JO_COMPILE_WITH_DUAL_CPU_SUPPORT
-        while (__jo_vdp1_frames_sent != JO_SHARED(__jo_vdp1_frames_done))
-            ;
-#endif
+        jo_vdp1_wait_frames_sent();
         while (JO_SHARED(__jo_vdp1_pending_table) || jo_vdp1_dma_busy())
             ;
         jo_vdp1_measure_vblank_erase();
@@ -1795,10 +1934,7 @@ void                                    __jo_vdp1_set_framerate_mode(void)
     unsigned int                        sr;
 
     // The frames sent are in the VRAM (the slave CPU copies them), given to the VDP1 (at a VBLANK) and drawn
-#ifdef JO_COMPILE_WITH_DUAL_CPU_SUPPORT
-    while (__jo_vdp1_frames_sent != JO_SHARED(__jo_vdp1_frames_done))
-        ;
-#endif
+    jo_vdp1_wait_frames_sent();
     while (JO_SHARED(__jo_vdp1_pending_table) || jo_vdp1_dma_busy())
         ;
     field = JO_SHARED(__jo_vdp1_vblank_fields);
@@ -1915,7 +2051,7 @@ void                                    __jo_vdp1_vblank(void)
         __jo_vdp1_test_last_state = 4;
     ++__jo_vdp1_test_vblanks[__jo_vdp1_test_last_state];
 #endif
-    if (!table || jo_vdp1_dma_busy())
+    if (!table || (jo_vdp1_dma_busy() && !JO_SHARED(__jo_vdp1_texture_copy)))
         return;
     if (JO_VDP1_MANUAL_CHANGE)
     {
@@ -1976,6 +2112,11 @@ void                                    __jo_vdp1_wait_previous_table(const unsi
 unsigned int                            __jo_vdp1_frame_tag(void)
 {
     return (__jo_vdp1_building_tag);
+}
+
+unsigned int                            __jo_vdp1_drawn_frame_tag(void)
+{
+    return (JO_SHARED(__jo_vdp1_taken_tag));
 }
 
 bool                                    __jo_vdp1_displayed_frame_changed(unsigned int * const tag)
@@ -2567,6 +2708,17 @@ static void                             __jo_vdp1_keep_window(void)
     frame->window_change_count = k + 1;
 }
 
+/** @brief Check if the current window is a screen of its own when it is clipped: its rectangle is the area the polygons are
+ *  culled in and cut at
+ *  @return true with windows apart (see jo_3d_window_clip()), and for the window drawn beside the screen (the transparency
+ *  layer): drawn after the others, never mixed with them. Culled against the whole frame buffer, its polygons beside it cost
+ *  the VDP1 all their pixels (the masks of the walls near the camera: up to 25000 pixels each for nothing)
+ */
+static  __jo_force_inline bool          jo_vdp1_is_window_a_screen(void)
+{
+    return (__jo_vdp1_windows_apart || __jo_vdp1_current_window == JO_VDP1_OFF_SCREEN_WINDOW);
+}
+
 void                                    __jo_vdp1_set_window(const short left, const short top, const short right, const short bottom,
                                                              const short zlimit, const short center_x, const short center_y)
 {
@@ -2585,7 +2737,7 @@ void                                    __jo_vdp1_set_window(const short left, c
     w->center_x = center_x;
     w->center_y = center_y;
     // (a clipped window of windows apart: its own screen, see jo_3d_window_clip())
-    w->screen = w->clip_mode != 0 && __jo_vdp1_windows_apart;
+    w->screen = w->clip_mode != 0 && jo_vdp1_is_window_a_screen();
     w->origin_x = w->screen ? left : 0;
     w->origin_y = w->screen ? top : 0;
     jo_vdp1_update_pre_clip_areas();
@@ -2603,10 +2755,10 @@ void                                    __jo_vdp1_set_window_clip(const bool cli
 
     w = &__jo_vdp1_windows[__jo_vdp1_current_window];
     // (the origin of the header changes with a screen of its own)
-    if ((clip && __jo_vdp1_windows_apart) != w->screen)
+    if ((clip && jo_vdp1_is_window_a_screen()) != w->screen)
         __jo_vdp1_keep_window();
     w->clip_mode = clip ? JO_VDP1_WINDOW_IN : 0;
-    w->screen = clip && __jo_vdp1_windows_apart;
+    w->screen = clip && jo_vdp1_is_window_a_screen();
     w->origin_x = w->screen ? w->left : 0;
     w->origin_y = w->screen ? w->top : 0;
     jo_vdp1_update_pre_clip_areas();

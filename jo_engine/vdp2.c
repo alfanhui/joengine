@@ -338,39 +338,47 @@ static bool                         __jo_vdp2_border_back_color = false;
 ** written at once (see jo_vdp2_now_begin()).
 */
 /** @brief Bits of the frame state (see jo_vdp2_frame_register()): one per register up to the color offsets, then groups
- *  of registers applied together: the screens displayed (BGON), the zoom reductions and the line scroll modes (ZMCTL,
- *  SCRCTL), the VRAM banks and their cycle patterns (RAMCTL, CYCA0L to CYCB1U: computed with the screens displayed and
+ *  of registers applied together: the line scroll tables (LSTA0U to LSTA1L), the back screen (BKTAU, BKTAL), the screens
+ *  displayed (BGON), the zoom reductions and the line scroll modes (ZMCTL, SCRCTL), the VRAM banks and their cycle
+ *  patterns (RAMCTL, CYCA0L to CYCB1U: computed with the screens displayed and
  *  their zoom), the windows (WPSX0 to LWTA1L) and the zoom of NBG0 and NBG1 */
-# define JO_VDP2_FRAME_FIRST_GROUP          (26)
+# define JO_VDP2_FRAME_FIRST_GROUP          (24)
+# define JO_VDP2_FRAME_LINE_SCROLL          (24)
+# define JO_VDP2_FRAME_BACK                 (25)
 # define JO_VDP2_FRAME_BGON                 (26)
 # define JO_VDP2_FRAME_CONTROL              (27)
 # define JO_VDP2_FRAME_CYCLES               (28)
 # define JO_VDP2_FRAME_WINDOWS              (29)
 # define JO_VDP2_FRAME_ZOOM_NBG0            (30)
 # define JO_VDP2_FRAME_ZOOM_NBG1            (31)
-# define JO_VDP2_FRAME_GROUPS               (6)
+# define JO_VDP2_FRAME_GROUPS               (8)
+# define JO_VDP2_FRAME_LINE_SCROLL_REGISTERS (4)
+# define JO_VDP2_FRAME_BACK_REGISTERS       (2)
 # define JO_VDP2_FRAME_CONTROL_REGISTERS    (2)
 # define JO_VDP2_FRAME_CYCLE_REGISTERS      (9)
 # define JO_VDP2_FRAME_WINDOW_REGISTERS     (16)
 # define JO_VDP2_FRAME_ZOOM_REGISTERS       (4)
 /** @brief Registers applied with the image of their frame (the values kept for each frame) */
-# define JO_VDP2_FRAME_REGISTERS            (JO_VDP2_FRAME_FIRST_GROUP + 1 + JO_VDP2_FRAME_CONTROL_REGISTERS + \
+# define JO_VDP2_FRAME_BGON_SLOT            (JO_VDP2_FRAME_FIRST_GROUP + JO_VDP2_FRAME_LINE_SCROLL_REGISTERS + JO_VDP2_FRAME_BACK_REGISTERS)
+# define JO_VDP2_FRAME_REGISTERS            (JO_VDP2_FRAME_BGON_SLOT + 1 + JO_VDP2_FRAME_CONTROL_REGISTERS + \
                                              JO_VDP2_FRAME_CYCLE_REGISTERS + JO_VDP2_FRAME_WINDOW_REGISTERS + \
                                              2 * JO_VDP2_FRAME_ZOOM_REGISTERS)
 /** @brief The register count of each group, where its values are kept in a frame state */
 static const unsigned char          __jo_vdp2_frame_group_count[JO_VDP2_FRAME_GROUPS] =
 {
-    1, JO_VDP2_FRAME_CONTROL_REGISTERS, JO_VDP2_FRAME_CYCLE_REGISTERS, JO_VDP2_FRAME_WINDOW_REGISTERS,
+    JO_VDP2_FRAME_LINE_SCROLL_REGISTERS, JO_VDP2_FRAME_BACK_REGISTERS, 1, JO_VDP2_FRAME_CONTROL_REGISTERS, JO_VDP2_FRAME_CYCLE_REGISTERS, JO_VDP2_FRAME_WINDOW_REGISTERS,
     JO_VDP2_FRAME_ZOOM_REGISTERS, JO_VDP2_FRAME_ZOOM_REGISTERS
 };
 static const unsigned char          __jo_vdp2_frame_group_slot[JO_VDP2_FRAME_GROUPS] =
 {
     JO_VDP2_FRAME_FIRST_GROUP,
-    JO_VDP2_FRAME_FIRST_GROUP + 1,
-    JO_VDP2_FRAME_FIRST_GROUP + 1 + JO_VDP2_FRAME_CONTROL_REGISTERS,
-    JO_VDP2_FRAME_FIRST_GROUP + 1 + JO_VDP2_FRAME_CONTROL_REGISTERS + JO_VDP2_FRAME_CYCLE_REGISTERS,
-    JO_VDP2_FRAME_FIRST_GROUP + 1 + JO_VDP2_FRAME_CONTROL_REGISTERS + JO_VDP2_FRAME_CYCLE_REGISTERS + JO_VDP2_FRAME_WINDOW_REGISTERS,
-    JO_VDP2_FRAME_FIRST_GROUP + 1 + JO_VDP2_FRAME_CONTROL_REGISTERS + JO_VDP2_FRAME_CYCLE_REGISTERS + JO_VDP2_FRAME_WINDOW_REGISTERS +
+    JO_VDP2_FRAME_FIRST_GROUP + JO_VDP2_FRAME_LINE_SCROLL_REGISTERS,
+    JO_VDP2_FRAME_BGON_SLOT,
+    JO_VDP2_FRAME_BGON_SLOT + 1,
+    JO_VDP2_FRAME_BGON_SLOT + 1 + JO_VDP2_FRAME_CONTROL_REGISTERS,
+    JO_VDP2_FRAME_BGON_SLOT + 1 + JO_VDP2_FRAME_CONTROL_REGISTERS + JO_VDP2_FRAME_CYCLE_REGISTERS,
+    JO_VDP2_FRAME_BGON_SLOT + 1 + JO_VDP2_FRAME_CONTROL_REGISTERS + JO_VDP2_FRAME_CYCLE_REGISTERS + JO_VDP2_FRAME_WINDOW_REGISTERS,
+    JO_VDP2_FRAME_BGON_SLOT + 1 + JO_VDP2_FRAME_CONTROL_REGISTERS + JO_VDP2_FRAME_CYCLE_REGISTERS + JO_VDP2_FRAME_WINDOW_REGISTERS +
     JO_VDP2_FRAME_ZOOM_REGISTERS
 };
 
@@ -426,7 +434,8 @@ static void                         jo_vdp2_apply_text(const unsigned int end);
 #endif
 
 /** @brief The registers applied with the image of their frame: the scroll of NBG0 to NBG3, the addresses of the line
- *  scroll tables of NBG0 and NBG1 (a table per frame, see jo_vdp2_next_nbg1_line_scroll_xy()), the registers of the
+ *  scroll tables of NBG0 and NBG1 (a table per frame, see jo_vdp2_next_nbg1_line_scroll_xy()), the table of the back
+ *  screen, the registers of the
  *  rotation parameter B set with its matrix (coefficient table, character over the planes), the color offsets (see
  *  jo_set_screen_color_filter_a()), the screens displayed (BGON) with the VRAM banks and cycle patterns, the zoom of
  *  NBG0 and NBG1 with its reductions, the line scroll modes, and the windows (a line window table per frame, see
@@ -449,11 +458,14 @@ static  __jo_force_inline int       jo_vdp2_frame_register(const unsigned int in
     if (index == JO_VDP2_REG_INDEX(JO_VDP2_OVPNRB))
         return (13);
     // LSTA0U, LSTA0L, LSTA1U, LSTA1L
-    if (index - JO_VDP2_REG_INDEX(JO_VDP2_LSTA0U) < 4)
-        return ((int)(index - JO_VDP2_REG_INDEX(JO_VDP2_LSTA0U)) + 14);
+    if (index - JO_VDP2_REG_INDEX(JO_VDP2_LSTA0U) < JO_VDP2_FRAME_LINE_SCROLL_REGISTERS)
+        return (JO_VDP2_FRAME_LINE_SCROLL);
+    // BKTAU, BKTAL
+    if (index - JO_VDP2_REG_INDEX(JO_VDP2_BKTAU) < JO_VDP2_FRAME_BACK_REGISTERS)
+        return (JO_VDP2_FRAME_BACK);
     // CLOFEN, CLOFSL, COAR, COAG, COAB, COBR, COBG, COBB
     if (index - JO_VDP2_REG_INDEX(JO_VDP2_CLOFEN) < 8)
-        return ((int)(index - JO_VDP2_REG_INDEX(JO_VDP2_CLOFEN)) + 18);
+        return ((int)(index - JO_VDP2_REG_INDEX(JO_VDP2_CLOFEN)) + 14);
     if (index == JO_VDP2_REG_INDEX(JO_VDP2_BGON))
         return (JO_VDP2_FRAME_BGON);
     // ZMCTL, SCRCTL
@@ -485,11 +497,12 @@ static  __jo_force_inline unsigned int  jo_vdp2_frame_register_index(const int n
         JO_VDP2_REG_INDEX(JO_VDP2_SCYDN0), JO_VDP2_REG_INDEX(JO_VDP2_SCXIN1), JO_VDP2_REG_INDEX(JO_VDP2_SCXDN1),
         JO_VDP2_REG_INDEX(JO_VDP2_SCYIN1), JO_VDP2_REG_INDEX(JO_VDP2_SCYDN1), JO_VDP2_REG_INDEX(JO_VDP2_SCXN2),
         JO_VDP2_REG_INDEX(JO_VDP2_SCYN2), JO_VDP2_REG_INDEX(JO_VDP2_SCXN3), JO_VDP2_REG_INDEX(JO_VDP2_SCYN3),
-        JO_VDP2_REG_INDEX(JO_VDP2_KTCTL), JO_VDP2_REG_INDEX(JO_VDP2_OVPNRB), JO_VDP2_REG_INDEX(JO_VDP2_LSTA0U),
-        JO_VDP2_REG_INDEX(JO_VDP2_LSTA0L), JO_VDP2_REG_INDEX(JO_VDP2_LSTA1U), JO_VDP2_REG_INDEX(JO_VDP2_LSTA1L),
+        JO_VDP2_REG_INDEX(JO_VDP2_KTCTL), JO_VDP2_REG_INDEX(JO_VDP2_OVPNRB),
         JO_VDP2_REG_INDEX(JO_VDP2_CLOFEN), JO_VDP2_REG_INDEX(JO_VDP2_CLOFSL), JO_VDP2_REG_INDEX(JO_VDP2_COAR),
         JO_VDP2_REG_INDEX(JO_VDP2_COAG), JO_VDP2_REG_INDEX(JO_VDP2_COAB), JO_VDP2_REG_INDEX(JO_VDP2_COBR),
-        JO_VDP2_REG_INDEX(JO_VDP2_COBG), JO_VDP2_REG_INDEX(JO_VDP2_COBB), JO_VDP2_REG_INDEX(JO_VDP2_BGON),
+        JO_VDP2_REG_INDEX(JO_VDP2_COBG), JO_VDP2_REG_INDEX(JO_VDP2_COBB),
+        0, 0, // (free)
+        JO_VDP2_REG_INDEX(JO_VDP2_LSTA0U), JO_VDP2_REG_INDEX(JO_VDP2_BKTAU), JO_VDP2_REG_INDEX(JO_VDP2_BGON),
         JO_VDP2_REG_INDEX(JO_VDP2_ZMCTL), JO_VDP2_REG_INDEX(JO_VDP2_RAMCTL), JO_VDP2_REG_INDEX(JO_VDP2_WPSX0),
         JO_VDP2_REG_INDEX(JO_VDP2_ZMXIN0), JO_VDP2_REG_INDEX(JO_VDP2_ZMXIN1),
     };
@@ -960,6 +973,18 @@ static unsigned int                 jo_vdp2_character_access_count(const jo_vdp2
     return (count);
 }
 
+/** @brief Get the VRAM accesses needed to read the map of a screen
+ *  @param s Screen configuration
+ *  @return 1, 2 for a reduction to 1/2, 4 to 1/4 (VDP2 manual, chapter 3.3, table 3.2)
+ */
+static unsigned int                 jo_vdp2_pattern_name_access_count(const jo_vdp2_screen *s)
+{
+    jo_fixed                        zoom;
+
+    zoom = __jo_screen.hires ? JO_DIV_BY_2(s->zoom_x) : s->zoom_x;
+    return (zoom > JO_FIXED_2 ? 4 : zoom > JO_FIXED_1 ? 2 : 1);
+}
+
 /** @brief Check if a VRAM bank is used by the rotation scroll screen
  *  @param bank Bank index (0 = A0, 1 = A1, 2 = B0, 3 = B1)
  *  @return true if RBG0 is displayed and reads this bank
@@ -975,7 +1000,8 @@ static bool                         jo_vdp2_is_bank_used_by_rotation(const unsig
 
 /** @brief Check the banks of the pattern name reads (once): 2 banks at most in a cycle, A0 or B0, and A1 or B1 (VDP2 manual,
  *  chapter 3.3; A or B when a bank is not split). The maps of the scroll screens in A0 and B0 (or A1 and B1): a console
- *  displays the character 0 everywhere, the emulators display them
+ *  displays the character 0 everywhere, or the same character on the whole line, the emulators display them. The map of
+ *  RBG0 counts too (its bank is not in the access slots)
  *  @param slots The access slots of each bank (see jo_vdp2_update_cycle_patterns())
  */
 static void                         jo_vdp2_check_pattern_name_banks(unsigned char slots[4][8])
@@ -991,6 +1017,9 @@ static void                         jo_vdp2_check_pattern_name_banks(unsigned ch
         for (JO_ZERO(i); i < 8; ++i)
             if (slots[bank][i] <= JO_VDP2_CYCLE_PATTERN_NAME(3))
                 names[bank] = true;
+        if (jo_vdp2_is_bank_used_by_rotation(bank) &&
+            ((unsigned int)(JO_VDP2_GET(JO_VDP2_RAMCTL) >> JO_MULT_BY_2(bank)) & JO_VDP2_ROTATION_DATA_MASK) == JO_VDP2_ROTATION_DATA_PATTERN_NAME)
+            names[bank] = true;
     }
     if (!reported && ((names[0] && names[2]) || (names[1] && names[3])))
     {
@@ -1064,7 +1093,9 @@ static void                         jo_vdp2_update_cycle_patterns(void)
             if (slots[bank][0] == JO_VDP2_CYCLE_PATTERN_NAME(n) || slots[bank][1] == JO_VDP2_CYCLE_PATTERN_NAME(n) ||
                 slots[bank][2] == JO_VDP2_CYCLE_PATTERN_NAME(n) || slots[bank][3] == JO_VDP2_CYCLE_PATTERN_NAME(n))
                 continue;
-            if (used[bank] < 4)
+            // (a reduction reads its map 2 or 4 times; in high resolution, without the slots of the CPU for the characters,
+            // only once)
+            for (count = __jo_screen.hires ? 1 : jo_vdp2_pattern_name_access_count(s); count > 0 && used[bank] < 4; --count)
             {
                 pattern_name_slot = used[bank];
                 slots[bank][used[bank]++] = JO_VDP2_CYCLE_PATTERN_NAME(n);
@@ -2806,8 +2837,10 @@ void                                jo_color_gradient(const jo_color_stop * cons
         colors[line] = stops[count - 1].color;
 }
 
-/** @brief Back screen color tables (one color per line), the table displayed changes at each call */
-static jo_color                     *back_color_lines[2] = {JO_NULL, JO_NULL};
+/** @brief Back screen color tables (one color per line): the CPUs are up to 3 frames ahead of the image displayed, its table
+ *  must not change */
+# define JO_VDP2_BACK_TABLES             (4)
+static jo_color                     *back_color_lines[JO_VDP2_BACK_TABLES] = {JO_NULL, JO_NULL, JO_NULL, JO_NULL};
 static int                          back_color_lines_index = 0;
 
 void                                jo_set_background_line_colors(const jo_color * const colors)
@@ -2824,9 +2857,9 @@ void                                jo_set_background_line_colors(const jo_color
         return ;
     }
 #endif
-    // 2 tables: the table displayed is not changed during the display. A table of the most lines of a screen: the screen
+    // A table of the most lines of a screen: the screen
     // can get more lines than JO_TV_HEIGHT (jo_core_set_screen_resolution()), the VDP2 read after a table of JO_TV_HEIGHT
-    back_color_lines_index ^= 1;
+    back_color_lines_index = (back_color_lines_index + 1) % JO_VDP2_BACK_TABLES;
     if (back_color_lines[back_color_lines_index] == JO_NULL &&
         (back_color_lines[back_color_lines_index] = jo_vdp2_malloc(JO_VDP2_LINE_COLOR_TABLE, JO_VDP2_LINE_COLOR_LINES * sizeof(jo_color))) == JO_NULL)
     {
@@ -2842,7 +2875,7 @@ void                                jo_set_background_line_colors(const jo_color
     for (line = JO_TV_HEIGHT; line < JO_MIN(__jo_screen.height, JO_VDP2_LINE_COLOR_LINES); ++line)
         tail[line] = colors[JO_TV_HEIGHT - 1];
     offset = jo_vdp2_vram_offset(table) >> 1;
-    // Bit 15: one color per line (applied during the next VBLANK)
+    // Bit 15: one color per line (applied with the image of the frame)
     JO_VDP2_SET(JO_VDP2_BKTAU, JO_VDP2_BKTAU_LINE_MODE | ((offset >> 16) & 0x7));
     JO_VDP2_SET(JO_VDP2_BKTAL, offset & JO_VDP2_TABLE_ADDRESS_LOW_16BITS_MASK);
 }
@@ -5844,3 +5877,13 @@ void                                    jo_core_set_screen_palette(const int pal
     __jo_vdp2_screen_palette = palette_id;
     jo_vdp2_set_tv_mode();
 }
+
+#ifdef JO_COMPILE_WITH_PRINTF_SUPPORT
+
+const unsigned char                     *__jo_vdp2_get_printf_glyph(const char c)
+{
+    return (&__jo_vdp2_printf_font[JO_MULT_BY_8((int)c)]);
+}
+
+#endif
+

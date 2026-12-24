@@ -190,10 +190,12 @@ int				jo_sprite_name2id(const char * const restrict filename)
 }
 #endif
 
-int				            __jo_sprite_replace(const jo_img * const img, const int sprite_id, const bool async)
+int				            __jo_sprite_replace(const jo_img * const img, const int sprite_id, const jo_sprite_copy copy)
 {
     jo_texture_definition   *texture;
     jo_picture_definition   *picture;
+    void                    *vram;
+    unsigned int            size;
 
     texture = &__jo_sprite_def[sprite_id];
     picture = &__jo_sprite_pic[sprite_id];
@@ -219,14 +221,13 @@ int				            __jo_sprite_replace(const jo_img * const img, const int sprit
         return (sprite_id);
     }
 #endif
-    picture->data = img->data;
-    if (async)
-        jo_dma_copy_async(picture->data, (void *)(JO_VDP1_VRAM + JO_MULT_BY_8(texture->adr)),
-                          jo_sprite_texture_bytes(texture->width * texture->height, picture->color_mode));
-    else
-        jo_dma_copy(picture->data, (void *)(JO_VDP1_VRAM + JO_MULT_BY_8(texture->adr)),
-                    jo_sprite_texture_bytes(texture->width * texture->height, picture->color_mode));
-    picture->data = (void *)(JO_VDP1_VRAM + JO_MULT_BY_8(texture->adr));
+    vram = (void *)(JO_VDP1_VRAM + JO_MULT_BY_8(texture->adr));
+    size = jo_sprite_texture_bytes(texture->width * texture->height, picture->color_mode);
+    if (copy == JO_SPRITE_COPY_WAIT)
+        jo_dma_copy(img->data, vram, size);
+    else if (copy == JO_SPRITE_COPY_BACKGROUND || !__jo_vdp1_copy_texture(img->data, vram, size))
+        jo_dma_copy_async(img->data, vram, size);
+    picture->data = vram;
     __jo_sprite_end_codes[sprite_id] = false;
     __jo_sprite_mean_color[sprite_id] = 0;
 #ifdef JO_COMPILE_WITH_3D_SUPPORT
@@ -242,7 +243,7 @@ int				            __jo_sprite_replace(const jo_img * const img, const int sprit
 
 int				            jo_sprite_replace(const jo_img * const img, const int sprite_id)
 {
-    return (__jo_sprite_replace(img, sprite_id, false));
+    return (__jo_sprite_replace(img, sprite_id, JO_SPRITE_COPY_WAIT));
 }
 
 /** @brief Add a sprite in the VRAM after the last one
@@ -524,7 +525,31 @@ int                         jo_sprite_replace_4bits_image(const jo_img_4bits * c
     raw.width = img->width;
     raw.height = img->height;
     raw.data = img->data;
-    return (__jo_sprite_replace((const jo_img *)&raw, sprite_id, false));
+    return (__jo_sprite_replace((const jo_img *)&raw, sprite_id, JO_SPRITE_COPY_WAIT));
+}
+
+int                         jo_sprite_replace_8bits_image(const jo_img_8bits * const img, const int sprite_id)
+{
+    jo_raw_img              raw;
+
+#ifdef JO_DEBUG
+    if (img == JO_NULL)
+    {
+        jo_core_error("img is null");
+        return (sprite_id);
+    }
+    if (sprite_id < 0 || __JO_SPRITE_IS_MISSING(sprite_id))
+        return (sprite_id);
+    if (__jo_sprite_pic[sprite_id].color_mode != JO_VDP1_TEXTURE_SIZE_SHIFT_256_COLORS)
+    {
+        jo_core_error("Sprite %d is not a 256 colors sprite", sprite_id);
+        return (sprite_id);
+    }
+#endif
+    raw.width = img->width;
+    raw.height = img->height;
+    raw.data = img->data;
+    return (__jo_sprite_replace((const jo_img *)&raw, sprite_id, JO_SPRITE_COPY_WAIT));
 }
 
 JO_LOW_WORK_RAM_CODE

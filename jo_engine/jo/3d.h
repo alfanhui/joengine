@@ -584,6 +584,15 @@ bool                                jo_3d_orbit_camera_move_with_pad(jo_3d_orbit
  */
 void                                jo_3d_orbit_camera_get_position(const jo_3d_orbit_camera * const cam, jo_pos3D_fixed * const position);
 
+/** @brief The view axes of an orbit camera, without the matrix of the 3D: for a software renderer, a sprite
+ *  @param cam Camera
+ *  @param right Direction of the right of the screen (length 1, in the world: Y down)
+ *  @param down Direction of its bottom
+ *  @param forward Direction of the view, from the camera to its target
+ */
+void                                jo_3d_orbit_camera_get_axes(const jo_3d_orbit_camera * const cam, jo_vector_fixed * const right,
+                                                                jo_vector_fixed * const down, jo_vector_fixed * const forward);
+
 /** @brief Look at the scene from an orbit camera (jo_3d_camera_look_at() from its position to its target)
  *  @param cam Orbit camera
  */
@@ -1154,8 +1163,8 @@ void                                jo_3d_set_mesh_light(jo_3d_mesh * const mesh
  *  @remarks Each polygon lit with different levels at its vertices takes a gouraud table of the frame (8 bytes of the VRAM
  *           of the VDP1, 3 sets for the frames in progress): the tables of the polygons of the largest mesh are reserved,
  *           jo_3d_set_smooth_light_tables() for more (several objects drawn in a frame). Out of tables: one level per polygon
- *  @remarks Drawn by the C loop (the light of 4 vertices per polygon instead of one: about 3 times the time of the polygons
- *           of the assembly loop), by both CPUs. With the cel shading, the vertices take the level of their band
+ *  @remarks The light of 4 vertices per polygon instead of one (about 1.7 times the time of the polygons lit with one level),
+ *           by both CPUs. With the cel shading, the vertices take the level of their band
  *           (jo_3d_set_light_bands()): the bands blend over one polygon instead of steps. If all four levels agree,
  *           their common level is used without allocating a Gouraud table for the polygon
  *  @remarks One level per polygon: a matrix that scales the object differently on its axes, the palette lighting
@@ -1343,8 +1352,8 @@ typedef enum
  *  @return false if end < start + 1 unit or out of VDP1 memory (no fog then)
  *  @remarks The tables are taken in the memory of the sprites the first time (jo_3d_set_fog() again with more polygons
  *  takes new ones: the old ones are given back if they are the last sprite). The slave CPU takes the fog at jo_3d_slave_begin()
- *  @remarks The objects with a vertex beyond start are drawn by the C loop (slower than the assembly loop for
- *  each polygon): a start far enough saves time
+ *  @remarks A polygon with a vertex beyond start costs more CPU time than the others (the colors of its 4 vertices, a gouraud
+ *  table): a start far enough saves time
  */
 bool                                jo_3d_set_fog(const jo_color color, const jo_fixed start, const jo_fixed end, const unsigned int max_polygons);
 
@@ -1698,6 +1707,20 @@ static  __jo_force_inline bool      jo_3d_mesh_draw_ranges(const jo_3d_mesh * co
     return (__jo_3d_draw_ranges(&mesh->data, point_count, ranges, range_count));
 }
 
+/** @brief Draw some ranges of polygons of a mesh whose points are known too: only these points are transformed (the part of
+ *  a grid in the field of view: a range of points per row, not all the points between the first and the last one)
+ *  @param mesh Mesh
+ *  @param points Ranges of points (first, count): all the points used by the polygons of the ranges
+ *  @param point_range_count Number of ranges of points
+ *  @param ranges Ranges of polygons
+ *  @param range_count Number of ranges of polygons
+ *  @return false if the VDP1 command table is full
+ *  @warning A polygon that uses a point out of the ranges is drawn with an old position of this point
+ */
+bool                                jo_3d_mesh_draw_points_ranges(const jo_3d_mesh * const mesh, const jo_3d_polygon_range * const points,
+                                                                  const int point_range_count, const jo_3d_polygon_range * const ranges,
+                                                                  const int range_count);
+
 /** @brief Add polygons to a list of ranges (see jo_3d_mesh_draw_ranges()): joined to the last range when they follow it
  *  @param ranges Ranges (room for one more)
  *  @param range_count Number of ranges (updated)
@@ -1915,7 +1938,8 @@ static  __jo_force_inline bool      jo_3d_window(const int left, const int top, 
  *  polygons are culled, cut and drawn in parts against its rectangle, not against the whole screen (its commands are
  *  relative to its top left corner: the local coordinates of the VDP1, written at the end of the frame: the window must
  *  not change during the frame). Else the polygons are only clipped by the VDP1 to the rectangle of the window at the end
- *  of the frame (a mirror)
+ *  of the frame (a mirror). The window drawn beside the screen (JO_3D_LAYER_WINDOW: the transparency layer, the render to
+ *  image) is always a screen of its own
  */
 static  __jo_force_inline void      jo_3d_window_clip(const bool clip)
 {
@@ -2689,6 +2713,12 @@ void                                jo_3d_slave_set_scale_fixed(const jo_fixed x
  */
 bool                                jo_3d_slave_mesh_draw_ranges(const jo_3d_mesh * const mesh, const unsigned int point_count,
                                                                  const jo_3d_polygon_range * const ranges, const int range_count);
+
+/** @brief Draw some ranges of polygons of a mesh whose points are known too, on the slave CPU (see
+ *  jo_3d_mesh_draw_points_ranges()) */
+bool                                jo_3d_slave_mesh_draw_points_ranges(const jo_3d_mesh * const mesh, const jo_3d_polygon_range * const points,
+                                                                        const int point_range_count,
+                                                                        const jo_3d_polygon_range * const ranges, const int range_count);
 
 /** @brief jo_3d_slave_mesh_draw_ranges() with the points of the ranges known (see __jo_3d_draw_ranges_from()) */
 bool                                __jo_3d_slave_draw_ranges_from(const jo_3d_mesh * const mesh, const unsigned int first_point,
