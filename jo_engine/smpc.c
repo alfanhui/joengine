@@ -435,6 +435,37 @@ static void __attribute__((interrupt_handler)) jo_smpc_handler(void)
  */
 void                                    __jo_smpc_vblank_in(void)
 {
+#ifdef JO_PC
+    // A standard pad in each port: its 2 bytes, as the SMPC sends them
+    unsigned short                      buttons[2];
+    unsigned char                       clock[7];
+    bool                                there[2];
+    unsigned char                       data[2];
+    int                                 port;
+    int                                 first;
+
+    __jo_pc_pads(buttons, there);
+    __jo_pc_clock(clock);
+    __jo_smpc_status.year = (unsigned short)((clock[0] << 8) | clock[1]);
+    __jo_smpc_status.month = clock[2];
+    __jo_smpc_status.day = clock[3];
+    __jo_smpc_status.hour = clock[4];
+    __jo_smpc_status.minute = clock[5];
+    __jo_smpc_status.second = clock[6];
+    for (JO_ZERO(port); port < 2; ++port)
+    {
+        first = port * JO_SMPC_PERIPHERAL_PER_PORT;
+        if (there[port])
+        {
+            data[0] = (unsigned char)(buttons[port] >> 8);
+            data[1] = (unsigned char)buttons[port];
+            jo_smpc_fill_peripheral(first, JO_PERIPHERAL_ID_STANDARD_PAD, data, sizeof(data));
+        }
+        else
+            jo_smpc_clear_peripheral(&__jo_smpc_peripherals[first]);
+        __jo_smpc_port_end[port] = (unsigned char)(first + (there[port] ? 1 : 0));
+    }
+#else
     // An INTBACK still running at the second VBLANK-IN, the SMPC idle: it was dropped. The SMPC waits for the request of the
     // next batch until the VBLANK-IN only (its interrupt handled too late: the interrupts masked a long time), then stops
     // without an interrupt; the peripherals were never read again (the pads frozen, measured in Mednafen NTSC)
@@ -468,6 +499,7 @@ void                                    __jo_smpc_vblank_in(void)
                                        ((__jo_smpc_gun_ports & 2) ? JO_SMPC_INTBACK_NO_DATA(1) : 0));
     jo_smpc_write_byte(InputRegister2, JO_SMPC_INTBACK_END);
     jo_smpc_write_byte(CommandRegister, FetchStatusAndPeripheralData);
+#endif
 }
 
 /*
@@ -651,7 +683,7 @@ void                                    __jo_smpc_command(const jo_smpc_command 
     for (;;)
     {
         while (__jo_smpc_intback_busy)
-            ;
+            JO_HARDWARE_WAIT();
         sr = __jo_core_disable_interrupts();
         if (!__jo_smpc_intback_busy)
             break;

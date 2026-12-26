@@ -388,6 +388,9 @@ static int                      jo_cd_sector_count(void)
  */
 static int                      jo_cd_init(void)
 {
+#ifdef JO_PC
+    return (0);
+#else
     register unsigned int       i;
 
     if (__jo_cd_initialized)
@@ -417,6 +420,7 @@ static int                      jo_cd_init(void)
     jo_cd_command(JO_CD_CR1_VALUE(JO_CD_COMMAND_SET_DEVICE_CONNECTION, 0), 0, JO_CD_FILTER << 8, 0, JO_CD_HIRQ_ESEL, JO_NULL);
     __jo_cd_initialized = true;
     return (0);
+#endif
 }
 
 /** @brief Stop the current data read and drop the buffered sectors */
@@ -585,6 +589,10 @@ static int                      jo_cd_get_sectors(const unsigned int n, unsigned
 static int                      jo_cd_read_sectors(const unsigned int fad, const unsigned int count, unsigned char *buf, unsigned int bytes,
                                                    unsigned int read_ahead_end)
 {
+#ifdef JO_PC
+    __jo_fs_stat_bytes += count * JO_SECTOR_SIZE;
+    return (__jo_pc_read_sectors(fad - JO_CD_FIRST_FAD, buf, bytes) ? 0 : -1);
+#else
     unsigned int                done;
     unsigned int                timeout;
     unsigned int                progress;
@@ -677,6 +685,7 @@ static int                      jo_cd_read_sectors(const unsigned int fad, const
     }
     __jo_fs_stat_vblanks += jo_core_get_vblank_count() - start;
     return (0);
+#endif
 }
 
 /** @brief The VBLANK of the start of the read or of the last sector taken (see jo_cd_take_sectors()) */
@@ -695,6 +704,10 @@ static unsigned int             __jo_cd_take_vblank = 0;
 static int                      jo_cd_take_sectors(const unsigned int fad, unsigned int count, unsigned char *buf, unsigned int bytes,
                                                    unsigned int read_ahead_end)
 {
+#ifdef JO_PC
+    __jo_fs_stat_bytes += count * JO_SECTOR_SIZE;
+    return (__jo_pc_read_sectors(fad - JO_CD_FIRST_FAD, buf, bytes) ? (int)count : -1);
+#else
     int                         available;
     int                         result;
     unsigned int                n;
@@ -759,6 +772,7 @@ static int                      jo_cd_take_sectors(const unsigned int fad, unsig
         JO_ZERO(__jo_cd_play_end_fad);
     }
     return ((int)n);
+#endif
 }
 
 /*
@@ -767,6 +781,9 @@ static int                      jo_cd_take_sectors(const unsigned int fad, unsig
 */
 void                            __jo_cd_play_tracks(const int from_track, const int to_track, const unsigned char play_mode)
 {
+#ifdef JO_PC
+    __jo_pc_cd_play(from_track, to_track, 0, play_mode);
+#else
     jo_cd_response              r;
 
     // Any data read in progress is cancelled (and its buffered sectors dropped)
@@ -776,8 +793,10 @@ void                            __jo_cd_play_tracks(const int from_track, const 
     // From index 1 of the first track up to the end of the last track (index 99)
     jo_cd_command(JO_CD_CR1_VALUE(JO_CD_COMMAND_PLAY, 0), JO_CD_POSITION_TRACK(from_track, JO_CD_FIRST_INDEX),
                   (play_mode << 8), JO_CD_POSITION_TRACK(to_track, JO_CD_LAST_INDEX), 0, &r);
+#endif
 }
 
+#ifndef JO_PC
 /** @brief The last sector of a track: the sector before the next track (the lead-out after the last one), from the
  *  table of contents (read again: not kept in RAM)
  *  @return The frame address, 0 if the table of contents is not read */
@@ -807,10 +826,14 @@ static unsigned int             jo_cd_track_end_fad(const int track)
     jo_cd_end_transfer();
     return ((next != 0 ? next : lead_out) - 1);
 }
+#endif
 
 void                            __jo_cd_play_from_fad(const unsigned int fad, const int from_track, const int to_track,
                                                       const unsigned char play_mode)
 {
+#ifdef JO_PC
+    __jo_pc_cd_play(from_track, to_track, fad, play_mode);
+#else
     jo_cd_response              r;
     unsigned int                end;
 
@@ -829,10 +852,14 @@ void                            __jo_cd_play_from_fad(const unsigned int fad, co
     jo_cd_command(JO_CD_CR1_VALUE(JO_CD_COMMAND_PLAY, JO_CD_POSITION_HIGH(JO_CD_POSITION_FAD(fad))), JO_CD_POSITION_LOW(fad),
                   (play_mode << 8) | JO_CD_POSITION_HIGH(JO_CD_POSITION_FAD(end - fad + 1)), JO_CD_POSITION_LOW(end - fad + 1), 0,
                   &r);
+#endif
 }
 
 int                             __jo_cd_get_status(unsigned int *fad)
 {
+#ifdef JO_PC
+    return (__jo_pc_cd_playing(fad) ? JO_CD_DRIVE_PLAY : JO_CD_DRIVE_PAUSE);
+#else
     jo_cd_response              r;
 
     if (jo_cd_init() < 0)
@@ -842,15 +869,20 @@ int                             __jo_cd_get_status(unsigned int *fad)
     if (fad != JO_NULL)
         *fad = JO_CD_STATUS_FAD(r.cr[2], r.cr[3]);
     return (JO_CD_STATUS(r.cr[0]));
+#endif
 }
 
 void                            __jo_cd_pause(void)
 {
+#ifdef JO_PC
+    __jo_pc_cd_pause();
+#else
     jo_cd_response              r;
 
     jo_cd_init();
     jo_cd_stop_read();
     jo_cd_command(JO_CD_CR1_VALUE(JO_CD_COMMAND_SEEK, JO_CD_POSITION_HIGH(JO_CD_POSITION_PAUSE)), JO_CD_POSITION_LOW(JO_CD_POSITION_PAUSE), 0, 0, 0, &r);
+#endif
 }
 
 /*

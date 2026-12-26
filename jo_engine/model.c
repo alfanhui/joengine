@@ -479,10 +479,14 @@ static bool                                 jo_3d_model_read_textures(jo_file * 
     entry = (unsigned char *)words;
     if (jo_fs_read_next_bytes(file, (char *)entry, 4) != 4)
         return (false);
+    JO_DISC32(entry, 1);
     for (count = *(const unsigned int *)entry; count > 0; --count)
     {
         if (jo_fs_read_next_bytes(file, (char *)entry, 24) != 24)
             return (false);
+#ifdef JO_PC
+        __jo_pc_model_texture_header(entry);
+#endif
         size = jo_3d_model_texture_size(entry);
         // Already loaded (another model): skipped
         if (jo_3d_model_find_texture((const char *)entry) >= 0)
@@ -499,6 +503,9 @@ static bool                                 jo_3d_model_read_textures(jo_file * 
             jo_free(pixels);
             return (false);
         }
+#ifdef JO_PC
+        __jo_pc_model_texture_pixels(entry, pixels, size);
+#endif
         jo_3d_model_add_embedded_texture(entry, pixels);
         jo_free(pixels);
     }
@@ -544,6 +551,10 @@ jo_3d_model                                 *jo_3d_load_model(const char * const
     }
     // Closed before the model is created: the textures that are not embedded are read from the CD (one file is open at a time)
     jo_fs_close(&file);
+#ifdef JO_PC
+    if (ok && data != JO_NULL)
+        __jo_pc_model(data, size);
+#endif
     if (ok && data != JO_NULL)
         // The model uses the data of the file (the points and the polygons are not copied)
         model = jo_3d_create_model(data, size, data, JO_NULL);
@@ -1783,6 +1794,9 @@ static __jo_force_inline int                jo_3d_morph_lerp(const short **first
     const short                             *coefficients = weights;
     int                                     value;
 
+#ifdef JO_PC
+    value = *p++ * coefficients[0] + *q++ * coefficients[1];
+#else
     __asm__ ("clrmac\n\t"
              "mac.w @%1+, @%3+\n\t"
              "mac.w @%2+, @%3+\n\t"
@@ -1790,6 +1804,7 @@ static __jo_force_inline int                jo_3d_morph_lerp(const short **first
              : "=r" (value), "+&r" (p), "+&r" (q), "+&r" (coefficients)
              : "m" (*(const short (*)[2])weights)
              : "mach", "macl", "memory");
+#endif
     *first = p;
     *second = q;
     return (value);
@@ -2297,7 +2312,21 @@ static jo_3d_model                          *jo_3d_create_model(const unsigned c
 JO_LOW_WORK_RAM_CODE
 jo_3d_model                                 *jo_3d_create_model_from_memory(const unsigned char * const data, const unsigned int size)
 {
+#ifdef JO_PC
+    // (the data can be a constant of the program: a copy is put in the byte order of this CPU, the model keeps nothing of it)
+    unsigned char * const                   copy = data != JO_NULL ? (unsigned char *)jo_malloc(size) : JO_NULL;
+    jo_3d_model                             *model;
+
+    if (copy == JO_NULL)
+        return (JO_NULL);
+    jo_memcpy(copy, data, size);
+    __jo_pc_model(copy, size);
+    model = jo_3d_create_model(copy, size, JO_NULL, JO_NULL);
+    jo_free(copy);
+    return (model);
+#else
     return (jo_3d_create_model(data, size, JO_NULL, JO_NULL));
+#endif
 }
 
 JO_LOW_WORK_RAM_CODE
@@ -2311,6 +2340,10 @@ jo_3d_model                                 *jo_3d_create_model_in_place(const u
     // The counts of the chunks first: the model, its mesh, the attributes of its polygons and the ids of its textures in
     // one memory block (a level of 1000 models: 4000 blocks less, each one found after a search among the others)
     // (a wrong file: jo_3d_create_model() says so, before the block is allocated)
+#ifdef JO_PC
+    if (data != JO_NULL)
+        __jo_pc_model((unsigned char *)data, size);
+#endif
     if (data == JO_NULL || size < JO_3D_MODEL_HEADER_SIZE || !jo_3d_model_is_tag(data, "JOM1") ||
         (data[4] << 8 | data[5]) > JO_3D_MODEL_VERSION)
         return (jo_3d_create_model(data, size, (void *)data, JO_NULL));

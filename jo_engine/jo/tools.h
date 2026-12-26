@@ -86,6 +86,32 @@ static  __jo_force_inline int        jo_swap_endian_int(int value)
     return ((((value) & 0xff000000) >> 24) | (((value) & 0x00ff0000) >>  8) | (((value) & 0x0000ff00) <<  8) | (((value) & 0x000000ff) << 24));
 }
 
+/** @brief A short of a little endian file (TGA, BIN), read as it is in the file, in the order of this CPU
+  * @param value Little endian short
+  * @return Its value (swapped on the Saturn; a PC is little endian too)
+  */
+static  __jo_force_inline short        jo_little_endian_short(const short value)
+{
+#ifdef JO_PC
+    return (value);
+#else
+    return (jo_swap_endian_short(value));
+#endif
+}
+
+/** @brief An unsigned short of a little endian file (see jo_little_endian_short())
+  * @param value Little endian unsigned short
+  * @return Its value
+  */
+static  __jo_force_inline unsigned short        jo_little_endian_ushort(const unsigned short value)
+{
+#ifdef JO_PC
+    return (value);
+#else
+    return (jo_swap_endian_ushort(value));
+#endif
+}
+
 /** @brief Read a big endian unsigned short (16 bits) from any address (the bytes of a file, aligned or not)
   * @param p Address of the first byte
   * @return Value

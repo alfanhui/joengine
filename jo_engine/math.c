@@ -681,6 +681,13 @@ jo_fixed        jo_vector_fixed_length(const jo_vector_fixed * const a)
 
     // Keep all 64 bits of the dot product: the root of the Q32 sum is the Q16 length.
     axis = &a->x;
+#ifdef JO_PC
+    (void)other;
+    square = (unsigned long long)__jo_pc_mac(&a->x, &a->x, 3, 1);
+    axis = JO_NULL;
+    high = (unsigned int)(square >> 32);
+    low = (unsigned int)square;
+#else
     __asm__ ("mov %3, %2\n\t"
              "clrmac\n\t"
              "mac.l @%3+, @%2+\n\t"
@@ -691,6 +698,7 @@ jo_fixed        jo_vector_fixed_length(const jo_vector_fixed * const a)
              : "=&r" (high), "=&r" (low), "=&r" (other), "+r" (axis)
              : "m" (*a)
              : "mach", "macl");
+#endif
     if (high == 0)
         return ((jo_fixed)jo_sqrt(low));
     square = ((unsigned long long)high << 32) | low;
@@ -884,7 +892,7 @@ jo_fixed                jo_fixed_sqrt(jo_fixed value)
     JO_SH2_DVSR = (int)y;
     JO_SH2_DVDNTH = (int)(v >> 16);
     JO_SH2_DVDNTL = (int)(v << 16);
-    y = (y + (unsigned int)JO_SH2_DVDNTL) >> 1;
+    y = (y + (unsigned int)JO_SH2_QUOTIENT) >> 1;
     // (y >= the integer part of the root, 1 more at most)
     square = (unsigned long long)y * y;
     if ((unsigned int)(square >> 32) > (v >> 16) ||
@@ -938,7 +946,7 @@ unsigned int        jo_sqrt(unsigned int value)
     JO_SH2_DVSR = (int)y;
     JO_SH2_DVDNTH = 0;
     JO_SH2_DVDNTL = (int)v;
-    y = (y + (unsigned int)JO_SH2_DVDNTL) >> 1;
+    y = (y + (unsigned int)JO_SH2_QUOTIENT) >> 1;
     // (y >= the integer part of the root, 1 more at most: y * y overflows only when y = 65536)
     if (y > 0xFFFF || y * y > v)
         --y;
@@ -970,7 +978,7 @@ jo_fixed        jo_fixed_rsqrt(jo_fixed value)
     JO_SH2_DVSR = (int)root;
     JO_SH2_DVDNTH = 1;
     JO_SH2_DVDNTL = (int)(root >> 1);
-    return ((jo_fixed)JO_SH2_DVDNTL);
+    return ((jo_fixed)JO_SH2_QUOTIENT);
 }
 
 /*
@@ -1244,7 +1252,7 @@ void jo_matrixf_perspective(const float vertical_field_of_view_in_deg, const flo
         JO_SH2_DVSR = n - f;
         JO_SH2_DVDNTH = (int)(numerator >> 32);
         JO_SH2_DVDNTL = (int)numerator;
-        m.m32 = (jo_fixed)JO_SH2_DVDNTL;
+        m.m32 = (jo_fixed)JO_SH2_QUOTIENT;
     }
     m.m23 = -JO_FIXED_1;
     m.m33 = 0;

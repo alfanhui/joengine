@@ -132,6 +132,10 @@ extern jo_profile_cpu               __jo_profile_cpu[2];
  */
 static  __jo_force_inline unsigned int  jo_profile_ticks(void)
 {
+#ifdef JO_PC
+    // (the counts of the profiler are right; its times are those of this computer, not of a Saturn)
+    return (__jo_pc_frc());
+#else
     unsigned int                    sr;
     unsigned int                    high;
     unsigned int                    low;
@@ -144,6 +148,7 @@ static  __jo_force_inline unsigned int  jo_profile_ticks(void)
     low = *(volatile unsigned char *)0xFFFFFE13;
     __asm__ volatile ("ldc %0, sr" : : "r" (sr) : "memory");
     return ((high << 8) | low);
+#endif
 }
 
 /** @brief Measures of the current CPU (Internal usage)
@@ -154,10 +159,14 @@ static  __jo_force_inline unsigned int  jo_profile_ticks(void)
  */
 static  __jo_force_inline jo_profile_cpu *__jo_profile_current_cpu(void)
 {
+#ifdef JO_PC
+    return (&__jo_profile_cpu[0]);
+#else
     unsigned int                    sp;
 
     __asm__ volatile ("mov r15, %0" : "=r" (sp));
     return (&__jo_profile_cpu[(sp & 0x000FFFFF) < 0x4000 ? 1 : 0]);
+#endif
 }
 
 /** @brief Add a value to a measure (Internal usage)

@@ -2069,7 +2069,7 @@ static void                                 jo_3d_normalize(jo_pos3D_fixed *v)
         JO_SH2_DVSR = len;
         JO_SH2_DVDNTH = 1 << 14;
         JO_SH2_DVDNTL = len - 1;
-        inverse = (jo_fixed)JO_SH2_DVDNTL;
+        inverse = (jo_fixed)JO_SH2_QUOTIENT;
         v->x = jo_3d_normalize_component(v->x, inverse, 30);
         v->y = jo_3d_normalize_component(v->y, inverse, 30);
         v->z = jo_3d_normalize_component(v->z, inverse, 30);
@@ -2080,7 +2080,7 @@ static void                                 jo_3d_normalize(jo_pos3D_fixed *v)
         JO_SH2_DVSR = len;
         JO_SH2_DVDNTH = 1 << 6;
         JO_SH2_DVDNTL = len - 1;
-        inverse = (jo_fixed)JO_SH2_DVDNTL;
+        inverse = (jo_fixed)JO_SH2_QUOTIENT;
         v->x = jo_3d_normalize_component(v->x, inverse, 22);
         v->y = jo_3d_normalize_component(v->y, inverse, 22);
         v->z = jo_3d_normalize_component(v->z, inverse, 22);
@@ -2214,6 +2214,10 @@ static void                                 jo_3d_matrix_translate(jo_fixed (* c
         jo_fixed                            delta;
 
         // MAC.L advances four bytes. Skip the other two columns to reach the next row.
+#ifdef JO_PC
+        (void)high;
+        delta = (jo_fixed)(__jo_pc_mac(axis, column, 3, 3) >> 16);
+#else
         __asm__ ("clrmac\n\t"
                  "mac.l @%2+, @%3+\n\t"
                  "add #8, %3\n\t"
@@ -2226,6 +2230,7 @@ static void                                 jo_3d_matrix_translate(jo_fixed (* c
                  : "=&r" (high), "=&r" (delta), "+r" (axis), "+r" (column)
                  : "m" (translation)
                  : "mach", "macl", "memory");
+#endif
         m[3][i] += delta;
     }
 }
@@ -2263,6 +2268,10 @@ static __jo_force_inline jo_fixed          jo_3d_rotation_mult(const jo_fixed x,
     jo_fixed                                high;
     jo_fixed                                product;
 
+#ifdef JO_PC
+    (void)high;
+    product = (jo_fixed)(((long long)x * y) >> 16);
+#else
     __asm__ ("dmuls.l %2, %3\n\t"
              "sts mach, %0\n\t"
              "sts macl, %1\n\t"
@@ -2270,6 +2279,7 @@ static __jo_force_inline jo_fixed          jo_3d_rotation_mult(const jo_fixed x,
              : "=&r" (high), "=&r" (product)
              : "r" (x), "r" (y)
              : "mach", "macl");
+#endif
     return (product);
 }
 
@@ -2710,6 +2720,14 @@ static  __jo_force_inline void              jo_3d_mac_dot(const jo_fixed * const
 
     p = a;
     q = b;
+#ifdef JO_PC
+    {
+        const unsigned long long            sum = (unsigned long long)__jo_pc_mac(p, q, 3, 1);
+
+        *high = (unsigned int)(sum >> 32);
+        *low = (unsigned int)sum;
+    }
+#else
     __asm__ ("clrmac\n\t"
              "mac.l @%2+, @%3+\n\t"
              "mac.l @%2+, @%3+\n\t"
@@ -2719,6 +2737,7 @@ static  __jo_force_inline void              jo_3d_mac_dot(const jo_fixed * const
              : "=r" (*high), "=r" (*low), "+r" (p), "+r" (q)
              :
              : "mach", "macl", "memory");
+#endif
 }
 
 /** @brief A dot product of rows in Q32 fits in a jo_fixed when its high word + 2^15 is under 2^16 (see jo_3d_row_product()) */
@@ -3302,6 +3321,11 @@ void __attribute__((noinline, used, externally_visible)) __jo_3d_project_slow(co
 extern void                                 __jo_3d_transform_loop(const jo_fixed columns[9], const jo_pos3D_fixed *in, jo_3d_vertex *out,
                                                                    const jo_3d_transform_params * const k);
 
+#ifdef JO_PC
+# define JO_PC_3D_TRANSFORM
+# include "pc/pc_3d_loops.h"
+# undef JO_PC_3D_TRANSFORM
+#else
 /* FINISH: project the pending vertex (r11, r12, r7: view space x, y and z, r13: output): the quotient of the division
    unit, the screen position, its outcode (JO_3D_CODE_LEFT 1, RIGHT 2, TOP 4, BOTTOM 8, GUARD 16, see jo_3d_screen_code()),
    then the packed vertex (very far outside of the screen: the view space position in the parallel array, VIEW 64) */
@@ -3661,6 +3685,7 @@ __asm__(
 "7:  .long 0xFFFFFF00\n"
 "10: .long ___jo_3d_project_slow\n"
 );
+#endif
 
 /** @brief Project vertices with no remaining rotation (same loop as __jo_3d_transform_loop(), without the dot products)
  *  @param unused (the columns of __jo_3d_transform_loop())
@@ -3710,8 +3735,10 @@ static __attribute__((noinline)) void      jo_3d_transform_vertices_dsp(jo_3d_cp
             jo_3d_dsp_start_batch(in + next, __jo_3d_dsp_results[buffer ^ 1], JO_MIN(count - next, JO_3D_DSP_BATCH));
         // The DMA of the DSP wrote the memory: the cache may hold old values
         r = __jo_3d_dsp_results[buffer];
+#ifndef JO_PC // (no cache to purge)
         for (JO_ZERO(i); i < n * 3 * sizeof(jo_fixed); i += JO_SH2_CACHE_LINE_SIZE)
             *(volatile unsigned int *)(JO_SH2_CACHE_PURGE_AREA | ((unsigned int)r + i)) = 0;
+#endif
         k->end = (const jo_pos3D_fixed *)(r + 3 * n);
         __jo_3d_project_loop(JO_NULL, r, ctx->vertices + first, k);
         n = JO_MIN(count - next, JO_3D_DSP_BATCH);
@@ -3899,8 +3926,8 @@ static __jo_force_inline void               jo_3d_read_gouraud_table(const unsig
     unsigned int                            cd;
 
     source = (const volatile unsigned int *)(JO_VDP1_VRAM + JO_MULT_BY_8(table_address));
-    ab = source[0];
-    cd = source[1];
+    ab = JO_PAIR(source[0]);
+    cd = JO_PAIR(source[1]);
     table[0] = (unsigned short)(ab >> 16);
     table[1] = (unsigned short)ab;
     table[2] = (unsigned short)(cd >> 16);
@@ -4772,8 +4799,8 @@ static __attribute__((noinline)) void       jo_3d_apply_fog(jo_3d_cpu_context * 
         // (2 32 bits writes: an access to the VRAM is slow, the table is 8 bytes aligned)
         grda = __jo_3d_fog_tables + (unsigned int)index;
         table = (volatile unsigned int *)(JO_VDP1_VRAM + JO_MULT_BY_8(grda));
-        table[0] = (packed[0] << 16) | packed[1];
-        table[1] = (packed[2] << 16) | packed[3];
+        table[0] = JO_PAIR((packed[0] << 16) | packed[1]);
+        table[1] = JO_PAIR((packed[2] << 16) | packed[3]);
     }
     else if (!textured)
     {
@@ -4885,8 +4912,8 @@ static __attribute__((noinline)) void       jo_3d_apply_smooth_light(jo_3d_cpu_c
     // (2 32 bits writes: an access to the VRAM is slow, the table is 8 bytes aligned)
     grda = __jo_3d_smooth_tables + (unsigned int)index;
     table = (volatile unsigned int *)(JO_VDP1_VRAM + JO_MULT_BY_8(grda));
-    table[0] = ((unsigned int)packed[0] << 16) | packed[1];
-    table[1] = ((unsigned int)packed[2] << 16) | packed[3];
+    table[0] = JO_PAIR(((unsigned int)packed[0] << 16) | packed[1]);
+    table[1] = JO_PAIR(((unsigned int)packed[2] << 16) | packed[3]);
     // (an untextured polygon: its own color, the light in the table; the half transparency or luminance kept, as the light
     // of a textured polygon)
     if (!textured)
@@ -5083,8 +5110,8 @@ static  __jo_force_inline bool              jo_3d_emit_polygon(jo_3d_cpu_context
         vertex_colors[3] = colors[mirrored ? 2 : 3];
         // (2 32 bits writes: an access to the VRAM is slow, the table is 8 bytes aligned)
         table = (volatile unsigned int *)(JO_VDP1_VRAM + JO_VDP1_CLIP_GOURAUD_TABLE_OFFSET + JO_MULT_BY_8(index));
-        table[0] = ((unsigned int)vertex_colors[rotation] << 16) | vertex_colors[rotation + 1];
-        table[1] = ((unsigned int)vertex_colors[rotation + 2] << 16) | vertex_colors[(rotation + 3) & 3];
+        table[0] = JO_PAIR(((unsigned int)vertex_colors[rotation] << 16) | vertex_colors[rotation + 1]);
+        table[1] = JO_PAIR(((unsigned int)vertex_colors[rotation + 2] << 16) | vertex_colors[(rotation + 3) & 3]);
         grda = JO_DIV_BY_8(JO_VDP1_CLIP_GOURAUD_TABLE_OFFSET) + index;
     }
     // The table of the polygon (its colors in the order of its vertices): not rotated
@@ -7295,7 +7322,7 @@ static int                                  jo_3d_emit_cells(const jo_3d_subdivi
     cc.th = th;
     cc.bits = line_bytes == JO_MULT_BY_2(texture->width) ? 16 : (line_bytes == texture->width ? 8 : 4);
     cc.grow = grow;
-    // (drawn in bands or as a grid: no tiles, see jo_3d_init_parts())
+    // (drawn in bands: no tiles, see jo_3d_emit_part_of())
     cc.error = s->tiles != JO_NULL && s->tiles->error != 0 ? s->tiles->error : JO_3D_SUBDIVISION_ERROR;
     JO_ZERO(cc.drawn);
     c.c0 = 0;
@@ -7407,8 +7434,8 @@ static __attribute__((noinline)) bool       jo_3d_emit_part(const jo_3d_subdivis
     if (colors != JO_NULL && (index = jo_3d_clip_table(ctx)) >= 0)
     {
         table = (volatile unsigned int *)(JO_VDP1_VRAM + JO_VDP1_CLIP_GOURAUD_TABLE_OFFSET + JO_MULT_BY_8(index));
-        table[0] = ((unsigned int)colors[0] << 16) | colors[1];
-        table[1] = ((unsigned int)colors[2] << 16) | colors[3];
+        table[0] = JO_PAIR(((unsigned int)colors[0] << 16) | colors[1]);
+        table[1] = JO_PAIR(((unsigned int)colors[2] << 16) | colors[3]);
         grda = JO_DIV_BY_8(JO_VDP1_CLIP_GOURAUD_TABLE_OFFSET) + index;
     }
     // The tile (the VDP1 reads the lines of a texture flipped horizontally from their end: it would stop at the end codes)
@@ -8528,6 +8555,11 @@ typedef struct
 extern void                                 __jo_3d_grid_project_loop(const jo_fixed (* const view)[3], const int count, jo_3d_vertex * const out,
                                                                       const jo_3d_grid_projection * const k);
 
+#ifdef JO_PC
+# define JO_PC_3D_GRID
+# include "pc/pc_3d_loops.h"
+# undef JO_PC_3D_GRID
+#else
 /* r4: view space points, r5: count, r6: output, r7: parameters; r13: the quotient of the point (its division started while
    the point before was finished), then its outcode (JO_3D_CODE_LEFT 1, RIGHT 2, TOP 4, BOTTOM 8, GUARD 16, NEAR 32); r1, r2:
    its view space x and y, then its screen position; r10, r11: its depth (and clamped); r8, r9, r3, r14: x, y and depth (and
@@ -8670,6 +8702,7 @@ __asm__(
 "    .align 2\n"
 "99: .long 0xFFFFFF00\n"
 );
+#endif
 
 /** @brief Draw a cell of a grid (or a part of a cell) that is not lean (see jo_3d_grid_run() for the others): by
  *  jo_3d_emit_part() or jo_3d_emit_polygon_call()
@@ -10295,6 +10328,9 @@ typedef struct
     const unsigned char                     *light_bands;   // 108: the level of each level (see jo_3d_set_light_bands())
 #endif
 }                                           jo_3d_polygon_loop;
+#ifdef JO_PC
+// (the offsets of these structures: only for the assembly)
+#else
 _Static_assert(__builtin_offsetof(jo_3d_polygon_loop, gouraud_offset) == 52, "__jo_3d_polygon_loop: offset of gouraud_offset");
 _Static_assert(__builtin_offsetof(jo_3d_polygon_loop, no_subdivision) == 56, "__jo_3d_polygon_loop: offset of no_subdivision");
 _Static_assert(__builtin_offsetof(jo_3d_polygon_loop, window_left) == 64 && __builtin_offsetof(jo_3d_polygon_loop, window_bottom) == 70,
@@ -10314,6 +10350,7 @@ _Static_assert(__builtin_offsetof(jo_3d_polygon_loop, light_bands) == 108, "__jo
 _Static_assert(__builtin_offsetof(jo_3d_light_context, ready) == 0 && __builtin_offsetof(jo_3d_light_context, uniform_scale) == 1 &&
                sizeof(bool) == 1 && __builtin_offsetof(jo_3d_light_context, light) == 4 &&
                __builtin_offsetof(jo_3d_light_context, inverse_scale) == 16, "__jo_3d_polygon_loop: the light context");
+#endif
 _Static_assert(JO_3D_USE_LIGHT == 8 && JO_3D_USE_PALETTE == 32 && JO_3D_USE_TEXTURE == 4 && JO_3D_LIGHT_IN_DETAIL == 64,
                "__jo_3d_polygon_loop: the sort flags");
 _Static_assert(JO_VDP1_COLOR_MODE_MASK == 0x38 && JO_VDP1_COLOR_MODE_RGB == 0x28 && JO_VDP1_COLOR_MODE_16_LOOKUP == 0x08 &&
@@ -11531,8 +11568,8 @@ static bool                                 jo_3d_draw_environment_smooth(const 
     // (the table of the polygon in the set of the frame; 2 writes of 32 bits: an access to the VRAM is slow)
     grda = e->smooth_tables + (*(volatile unsigned int *)JO_CACHE_THROUGH(&__jo_3d_clip_table_base) / JO_3D_CLIP_GOURAUD_TABLES) * e->smooth_polygons + (unsigned int)(p - k->state->polygons);
     table = (volatile unsigned int *)(JO_VDP1_VRAM + JO_MULT_BY_8(grda));
-    table[0] = (colors[0] << JO_3D_ENVIRONMENT_PAIR_SHIFT) | colors[1];
-    table[1] = (colors[2] << JO_3D_ENVIRONMENT_PAIR_SHIFT) | colors[3];
+    table[0] = JO_PAIR((colors[0] << JO_3D_ENVIRONMENT_PAIR_SHIFT) | colors[1]);
+    table[1] = JO_PAIR((colors[2] << JO_3D_ENVIRONMENT_PAIR_SHIFT) | colors[3]);
     flat.gouraud_table = (unsigned short)(grda - k->state->ctx->gouraud_offset);
     flat.direction = JO_VDP1_DIRECTION_COMMAND(JO_VDP1_POLYGON);
     // (a back face would be drawn with its vertices mirrored, the colors of its table in the wrong order)
@@ -11823,6 +11860,11 @@ void __attribute__((noinline, used, externally_visible)) __jo_3d_light_command(c
 extern bool                                 __jo_3d_polygon_loop(const jo_3d_polygon_loop * const k, const void *indexes,
                                                                  const jo_3d_polygon_attribute *a);
 
+#ifdef JO_PC
+# define JO_PC_3D_POLYGONS
+# include "pc/pc_3d_loops.h"
+# undef JO_PC_3D_POLYGONS
+#else
 __asm__(
      /* JO3DMIPABSMAX: acc = max(acc, |r0|). JO3DMIPEDGE: the longest of |dx| and |dy| of the edge p q in acc (r0, r3 used).
         (the names of the macros of gas ignore the case: not the name of an instruction) */
@@ -12897,6 +12939,7 @@ __asm__(
 "51: .long ___jo_3d_tiles\n"
 "28: .long ___jo_3d_no_tiles\n"
 );
+#endif
 
 #ifdef JO_3D_FINISH_COMMANDS
 /** @brief Most polygons of a range finished by jo_3d_finish_commands(): their attributes in 64 KB */

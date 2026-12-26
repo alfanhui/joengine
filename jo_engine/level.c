@@ -120,6 +120,9 @@ jo_level                            *jo_level_load(const char * const filename)
     if (level->data == JO_NULL)
         return (jo_level_refuse(level, filename, "file not found", 0));
     level->size = (unsigned int)len;
+#ifdef JO_PC
+    __jo_pc_level(level->data, level->size);
+#endif
     header = (const jo_level_file_header *)level->data;
     if (level->size < sizeof(*header) || header->magic != JO_LEVEL_MAGIC)
         return (jo_level_refuse(level, filename, "not a level file", 0));

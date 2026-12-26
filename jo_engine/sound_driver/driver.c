@@ -38,10 +38,23 @@
 
 #include "protocol.h"
 
-/** @brief The registers of the SCSP, seen by the 68000 */
-#define SCSP_SLOT(SLOT, OFFSET)     (*(volatile unsigned short *)(0x100000 + ((SLOT) << 5) + (OFFSET)))
-#define SCSP_COMMON(OFFSET)         (*(volatile unsigned short *)(0x100400 + (OFFSET)))
-#define RAM16(OFFSET)               (*(volatile unsigned short *)(OFFSET))
+/** @brief The registers of the SCSP, the sound RAM, seen by the 68000 */
+#ifndef JO_PC
+# define SCSP_AT                    (0x100000)
+# define RAM_AT(OFFSET)             (OFFSET)
+#else // (compiled for a PC, see pc/pc_sound_driver.c: where the SH-2 sees them)
+# define SCSP_AT                    (0x25B00000)
+# define RAM_AT(OFFSET)             (0x25A00000 + (OFFSET))
+#endif
+#define SCSP_SLOT(SLOT, OFFSET)     (*(volatile unsigned short *)(SCSP_AT + ((SLOT) << 5) + (OFFSET)))
+#define SCSP_COMMON(OFFSET)         (*(volatile unsigned short *)(SCSP_AT + 0x400 + (OFFSET)))
+#define RAM16(OFFSET)               (*(volatile unsigned short *)RAM_AT(OFFSET))
+/** @brief 16 bits, a sample or a value of a song: the high byte first in the sound RAM */
+#ifndef JO_PC
+# define BIG16(X)                   (X)
+#else
+# define BIG16(X)                   (__builtin_bswap16((unsigned short)(X)))
+#endif
 
 #define SLOTS                       (32)
 #define KEY_ON_EXECUTE              (0x1000)
@@ -73,6 +86,7 @@ static unsigned int                 glide_active;
 /** @brief Wait for the start of 2 samples: the keys written before are run by the SCSP */
 static void                         wait_samples(void)
 {
+#ifndef JO_PC // (the keys are run at once)
     int                             k;
 
     for (k = 0; k < 2; ++k)
@@ -81,12 +95,16 @@ static void                         wait_samples(void)
         while (!(SCSP_COMMON(COMMON_SCIPD) & SCIPD_SAMPLE))
             ;
     }
+#endif
 }
 
 /** @brief The keys of all the slots run at the next sample */
 static void                         key_execute(void)
 {
     SCSP_SLOT(0, 0) = SCSP_SLOT(0, 0) | KEY_ON_EXECUTE;
+#ifdef JO_PC
+    pc_sound_keys();
+#endif
 }
 
 static void                         glide_stop(const unsigned int slot)
@@ -118,7 +136,7 @@ static void                         run_commands(void)
     keys = 0;
     for (i = tail; i != head; i = (i + 1) & (JO_DRIVER_QUEUE_LENGTH - 1))
     {
-        cmd = (volatile unsigned short *)(JO_DRIVER_QUEUE + i * JO_DRIVER_COMMAND_SIZE);
+        cmd = (volatile unsigned short *)RAM_AT(JO_DRIVER_QUEUE + i * JO_DRIVER_COMMAND_SIZE);
         if ((cmd[0] >> 8) == JO_DRIVER_KEY_ON)
         {
             slot = cmd[0] & 0x1F;
@@ -134,7 +152,7 @@ static void                         run_commands(void)
     keys = 0;
     for (i = tail; i != head; i = (i + 1) & (JO_DRIVER_QUEUE_LENGTH - 1))
     {
-        cmd = (volatile unsigned short *)(JO_DRIVER_QUEUE + i * JO_DRIVER_COMMAND_SIZE);
+        cmd = (volatile unsigned short *)RAM_AT(JO_DRIVER_QUEUE + i * JO_DRIVER_COMMAND_SIZE);
         slot = cmd[0] & 0x1F;
         switch (cmd[0] >> 8)
         {
@@ -225,7 +243,7 @@ static void                         ima_table(void)
     long                            diff;
     short                           next;
 
-    table = (volatile unsigned long *)JO_DRIVER_IMA_TABLE;
+    table = (volatile unsigned long *)RAM_AT(JO_DRIVER_IMA_TABLE);
     for (i = 0; i < 89; ++i)
     {
         step = ima_steps[i];
@@ -285,14 +303,15 @@ static void                         ima_one(ima_channel * const state, volatile 
     unsigned long                   e;
     long                            sample;
 
-    e = ((const volatile unsigned long *)JO_DRIVER_IMA_TABLE)[(state->index >> 2) + code];
+    e = ((const volatile unsigned long *)RAM_AT(JO_DRIVER_IMA_TABLE))[(state->index >> 2) + code];
     state->index = (unsigned short)e;
     sample = state->sample + (short)(e >> 16);
     if (sample > 32767)
         sample = 32767;
     else if (sample < -32768)
         sample = -32768;
-    *out = (short)(state->sample = (short)sample);
+    state->sample = (short)sample;
+    *out = (short)BIG16(sample);
 }
 
 /** @brief Decode codes of a channel, at job_place in the ring (job_odd: the first code is the 2nd one of a byte)
@@ -374,18 +393,18 @@ static void                         ima_job_start(void)
     tail = RAM16(JO_DRIVER_JOB_TAIL);
     if (tail == RAM16(JO_DRIVER_JOB_HEAD))
         return;
-    job = (volatile unsigned short *)(JO_DRIVER_JOBS + (tail & (JO_DRIVER_JOB_LENGTH - 1)) * JO_DRIVER_JOB_SIZE);
+    job = (volatile unsigned short *)RAM_AT(JO_DRIVER_JOBS + (tail & (JO_DRIVER_JOB_LENGTH - 1)) * JO_DRIVER_JOB_SIZE);
     job_flags = job[0];
     job_left = job[1];
-    src = (const volatile unsigned char *)(((unsigned long)job[2] << 16) | job[3]);
+    src = (const volatile unsigned char *)RAM_AT(((unsigned long)job[2] << 16) | job[3]);
     ring = ((unsigned long)job[4] << 16) | job[5];
     job_mask = job[6];
     job_place = job[7];
     channels = (job_flags & JO_DRIVER_JOB_STEREO) ? 2 : 1;
     job_state = ima_state[(job_flags >> 3) & 1];
     job_odd = 0;
-    job_ring[0] = (volatile short *)ring;
-    job_ring[1] = (volatile short *)(ring + (unsigned long)(job_mask + 1) * 2 + 4);
+    job_ring[0] = (volatile short *)RAM_AT(ring);
+    job_ring[1] = (volatile short *)RAM_AT(ring + (unsigned long)(job_mask + 1) * 2 + 4);
     if (job_flags & JO_DRIVER_JOB_CHUNK)
     {
         // For each channel: its header, then its codes
@@ -405,9 +424,9 @@ static void                         ima_job_start(void)
         {
             job_state[c].sample = (short)(src[0] | (src[1] << 8));
             job_state[c].index = (unsigned short)((src[2] > 88 ? 88 : src[2]) * 64);
-            job_ring[c][job_place] = (short)job_state[c].sample;
+            job_ring[c][job_place] = (short)BIG16(job_state[c].sample);
             if (job_place == 0)
-                job_ring[c][job_mask + 1] = (short)job_state[c].sample;
+                job_ring[c][job_mask + 1] = (short)BIG16(job_state[c].sample);
         }
         job_place = (job_place + 1) & job_mask;
         --job_left;
@@ -442,6 +461,7 @@ static void                         ima_work(void)
     RAM16(JO_DRIVER_JOB_TAIL) = RAM16(JO_DRIVER_JOB_TAIL) + 1;
 }
 
+#ifndef JO_PC // (pc/pc_sound_driver.c calls each part when its time has come)
 void                                driver_main(void)
 {
     job = 0;
@@ -466,6 +486,7 @@ void                                driver_main(void)
         ima_work();
     }
 }
+#endif
 
 /*
 ** END OF FILE

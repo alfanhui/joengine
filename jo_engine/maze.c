@@ -350,10 +350,12 @@ static bool                             jo_vdp2_maze_show(jo_vdp2_maze * const m
     jo_vdp2_maze_set_floor(maze);
     for (JO_ZERO(i); i < file->sprites_count; ++i)
     {
+        JO_DISC16((void *)data, 2);
         image.width = ((const unsigned short *)data)[0];
         image.height = ((const unsigned short *)data)[1];
         data += 2 * sizeof(short);
         image.data = (unsigned short *)data;
+        JO_DISC16(image.data, (unsigned int)image.width * image.height);
         data += (unsigned int)image.width * image.height * sizeof(*image.data);
         if ((id = jo_sprite_add(&image)) < 0)
             return (false);
@@ -374,6 +376,7 @@ jo_vdp2_maze                            *jo_vdp2_load_maze(const char * const fi
     file = (const jo_maze_file *)jo_fs_read_file(filename, JO_NULL);
     if (file == JO_NULL)
         return (JO_NULL);
+    JO_DISC16((void *)file, sizeof(*file) / sizeof(short));
     cells = __jo_bits[2 * file->map_shift];
     squares = __jo_bits[2 * (file->map_shift + file->cell_shift - JO_MAZE_LIGHT_SHIFT)];
     size = cells + squares + (unsigned int)file->objects_count * sizeof(*maze->objects);
@@ -389,6 +392,7 @@ jo_vdp2_maze                            *jo_vdp2_load_maze(const char * const fi
     maze->light = maze->cells + cells;
     maze->objects = (const jo_vdp2_maze_object *)(maze->light + squares);
     maze->objects_count = file->objects_count;
+    JO_DISC16((void *)maze->objects, (unsigned int)maze->objects_count * sizeof(*maze->objects) / sizeof(short));
     maze->grid.cells = maze->cells;
     maze->grid.map_shift = file->map_shift;
     maze->grid.cell_shift = file->cell_shift;

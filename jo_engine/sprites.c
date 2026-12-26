@@ -615,6 +615,8 @@ int                                     jo_sprite_load_soft(const char * const f
     file = (jo_sprite_soft_file *)jo_fs_read_file(filename, JO_NULL);
     if (file == JO_NULL)
         return (-1);
+    JO_DISC16(file, sizeof(*file) / sizeof(short));
+    JO_DISC16(file->pixels, (unsigned int)file->width * file->height);
     if (palette->data == JO_NULL)
         jo_create_palette(palette);
     jo_palette_set_colors(palette, 1, file->colors, JO_PALETTE_MAX_COLORS);
@@ -709,18 +711,25 @@ bool                                    jo_lit_sprite_load(jo_lit_sprite * const
     start = jo_lit_sprite_read(filename, 0, JO_SECTOR_SIZE);
     if (start == JO_NULL)
         return (false);
+    JO_DISC32(start, sizeof(jo_lit_sprite_file) / sizeof(int));
     sectors = ((const jo_lit_sprite_file *)start)->sectors;
     jo_free(start);
     sprite->header = jo_lit_sprite_read(filename, 0, sectors * JO_SECTOR_SIZE);
     if (sprite->header == JO_NULL)
         return (false);
+    JO_DISC32(sprite->header, sizeof(jo_lit_sprite_file) / sizeof(int));
     file = (const jo_lit_sprite_file *)sprite->header;
+    JO_DISC32((void *)file->parts, 2 * (unsigned int)file->views);
     sprite->views = file->views;
     sprite->turn = file->turn;
     sprite->materials = file->materials;
     sprite->view = -1;
     sprite->directions = (const signed char (*)[4])&file->parts[file->views];
     sprite->material = (const jo_lit_sprite_material *)(sprite->directions + JO_LIT_SPRITE_CODES);
+#ifdef JO_PC
+    for (JO_ZERO(i); i < sprite->materials; ++i)
+        JO_DISC16((void *)sprite->material[i].diffuse, (sizeof(sprite->material->diffuse) + sizeof(sprite->material->shine)) / sizeof(short));
+#endif
     if (sprite->buffer == JO_NULL)
     {
         sprite->width = file->width;
@@ -751,6 +760,10 @@ bool                                    jo_lit_sprite_load(jo_lit_sprite * const
     for (JO_ZERO(i); i < sprite->views; ++i)
         if ((sprite->pixels[i] = jo_lit_sprite_read(filename, file->parts[i][0], file->parts[i][1])) == JO_NULL)
             return (false);
+#ifdef JO_PC
+    for (JO_ZERO(i); i < sprite->views; ++i)
+        JO_DISC16(sprite->pixels[i], (unsigned int)file->parts[i][1] / sizeof(short));
+#endif
     return (true);
 }
 

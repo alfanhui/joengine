@@ -1799,7 +1799,7 @@ jo_water                    *jo_water_create(const jo_water_config * const confi
         else
 #endif
             patterns = __jo_water_patterns;
-        made = patterns != JO_NULL && *(const unsigned short *)patterns == FOAM_PATTERN_SIZE &&
+        made = patterns != JO_NULL && JO_DISC_VALUE16(*(const unsigned short *)patterns) == FOAM_PATTERN_SIZE &&
                create_foam_textures(w, patterns + 4, patterns + 4 + FOAM_PATTERN_SIZE * FOAM_PATTERN_SIZE / 2) &&
                (config->bottom <= 0 || create_bottom_textures(w, patterns + 4 + FOAM_PATTERN_SIZE * FOAM_PATTERN_SIZE / 2 +
                                                                  FOAM_PATTERN_SIZE * FOAM_PATTERN_SIZE / 8));
@@ -2621,13 +2621,13 @@ static __attribute__((noinline)) void   quad_tables(unsigned int *table, const j
         c = *next++;
         if (along_z)
         {
-            table[0] = (b << 16) | c;
-            table[1] = (d << 16) | a;
+            table[0] = JO_PAIR((b << 16) | c);
+            table[1] = JO_PAIR((d << 16) | a);
         }
         else
         {
-            table[0] = (a << 16) | b;
-            table[1] = (c << 16) | d;
+            table[0] = JO_PAIR((a << 16) | b);
+            table[1] = JO_PAIR((c << 16) | d);
         }
         a = b;
         d = c;

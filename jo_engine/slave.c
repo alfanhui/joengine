@@ -376,7 +376,13 @@ void                                jo_core_slave_init(void)
     JO_ZERO(__jo_slave_idle_time);
     JO_SLAVE_GIVE_UP = 0;
     __jo_slave_started = false;
-    for (attempt = 0; attempt < JO_SLAVE_START_ATTEMPTS && !JO_SLAVE_RUNNING; ++attempt)
+#ifdef JO_PC
+    // (one CPU: the jobs of the slave CPU are done at once by the master CPU, as when the slave CPU doesn't start)
+    attempt = JO_SLAVE_START_ATTEMPTS;
+#else
+    attempt = 0;
+#endif
+    for (; attempt < JO_SLAVE_START_ATTEMPTS && !JO_SLAVE_RUNNING; ++attempt)
     {
         __jo_smpc_command(DisableSlaveCPU);
         // Boot ROM: slave entry point and stack

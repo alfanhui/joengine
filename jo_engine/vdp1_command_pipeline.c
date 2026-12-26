@@ -584,7 +584,7 @@ void                                    __jo_vdp1_clear_frame_buffers(void)
         JO_VDP1_FBCR = JO_VDP1_FBCR_MANUAL_CHANGE;
         vblanks = jo_core_get_vblank_count();
         while (jo_core_get_vblank_count() == vblanks)
-            ;
+            JO_HARDWARE_WAIT();
     }
     JO_VDP1_FBCR = JO_VDP1_INTERLACE ? JO_VDP1_FBCR_DOUBLE_INTERLACE : (JO_VDP1_MANUAL_CHANGE ? JO_VDP1_FBCR_MANUAL : 0);
 }
@@ -895,6 +895,7 @@ extern void                             __jo_vdp1_radix_scatter_byte(const unsig
  */
 extern void                             __jo_vdp1_radix_scatter_high(const unsigned short *keys, const unsigned short *in, const unsigned short *end,
                                                                      unsigned short *high, unsigned short *out);
+#ifndef JO_PC
 __asm__(
 "    .text\n"
 "    .align 2\n"
@@ -956,6 +957,7 @@ __asm__(
 "    rts\n"
 "    nop\n"
 );
+#endif
 
 /** @brief Check an aligned, nonempty array for equal entries, two at a time. */
 static bool                             jo_vdp1_all_equal(const unsigned short * const values, const unsigned int count)
@@ -984,13 +986,13 @@ static void                             jo_vdp1_radix_prefix(unsigned short * co
     pair = (jo_vdp1_word *)buckets + JO_DIV_BY_2(JO_VDP1_RADIX);
     for (JO_ZERO(sum); pair > (jo_vdp1_word *)buckets;)
     {
-        const unsigned int                  counts = *--pair;
+        const unsigned int                  counts = JO_PAIR(*--pair);
 
         if (counts == 0)
             continue;
         // The higher bucket is the low half of the SH-2 word and comes first.
         tmp = sum + JO_MULT_BY_2(counts & 0xFFFF);
-        *pair = (tmp << 16) | sum;
+        *pair = JO_PAIR((tmp << 16) | sum);
         sum = tmp + JO_MULT_BY_2(counts >> 16);
     }
 }
@@ -1352,6 +1354,7 @@ typedef struct
 extern void                             __jo_vdp1_build_dma(const unsigned short *order, const unsigned short *end, jo_vdp1_dma_build * const b);
 
 /* DMA_ENTRY: transfer r2 bytes from r1 to r13, merging consecutive sources. */
+#ifndef JO_PC
 __asm__(
 "    .macro DMA_ENTRY\n"
 "    cmp/eq r1, r11\n"
@@ -1466,6 +1469,7 @@ __asm__(
 "    rts\n"
 "    mov.l @r15+, r8\n"
 );
+#endif
 
 /** @brief Check if the SCU DMA copies a command table into the VRAM
  *  @return true until the end of the copy
@@ -1580,7 +1584,7 @@ static void                             jo_vdp1_send_frame(void *argument)
     // The previous table must be given to the VDP1 (at a VBLANK) before this one (and the SCU DMA must have copied it:
     // the indirect table and the headers are used again)
     while (JO_SHARED(__jo_vdp1_pending_table) || jo_vdp1_dma_busy())
-        ;
+        JO_HARDWARE_WAIT();
 
     // 1-cycle mode: the table we are about to fill may still be read by the VDP1 if the jump to the
     // other table was changed after the VDP1 started this field: wait for the end of
@@ -1591,7 +1595,7 @@ static void                             jo_vdp1_send_frame(void *argument)
     {
         field = JO_SHARED(__jo_vdp1_flip_field);
         while ((JO_VDP1_EDSR & JO_VDP1_EDSR_CURRENT_END) == 0 && JO_SHARED(__jo_vdp1_vblank_fields) == field)
-            ;
+            JO_HARDWARE_WAIT();
     }
     jo_profile_end(JO_PROFILE_VDP1_WAIT);
     jo_profile_begin(JO_PROFILE_VDP1_COPY);
@@ -1738,11 +1742,15 @@ static void                             jo_vdp1_send_frame(void *argument)
     // The SCU DMA reads the work RAM (the cache of the CPU writes through: the memory is up to date; the commands of
     // the slave CPU copied by the DMA controller of this CPU during the sort, see jo_3d_slave_copy_job(): finished)
     jo_dma_wait();
+#ifdef JO_PC
+    __jo_pc_scu_dma(dma);
+#else
     JO_SCU_DMA_ENABLE(JO_VDP1_SCU_DMA_LEVEL) = 0;
     JO_SCU_DMA_WRITE(JO_VDP1_SCU_DMA_LEVEL) = (unsigned int)dma;
     JO_SCU_DMA_ADD(JO_VDP1_SCU_DMA_LEVEL) = JO_SCU_DMA_ADD_READ4_WRITE2;
     JO_SCU_DMA_MODE(JO_VDP1_SCU_DMA_LEVEL) = JO_SCU_DMA_MODE_INDIRECT;
     JO_SCU_DMA_ENABLE(JO_VDP1_SCU_DMA_LEVEL) = JO_SCU_DMA_ENABLE_START;
+#endif
     JO_SHARED(__jo_vdp1_next_table) = (table == JO_VDP1_TABLE_A_OFFSET) ? JO_VDP1_TABLE_B_OFFSET : JO_VDP1_TABLE_A_OFFSET;
     jo_profile_end(JO_PROFILE_VDP1_COPY);
     // Displayed at the first VBLANK after the end of the copy (see __jo_vdp1_vblank())
@@ -1819,12 +1827,16 @@ static  __jo_force_inline void          jo_vdp1_wait_frames_sent(void)
 {
 #ifdef JO_COMPILE_WITH_DUAL_CPU_SUPPORT
     while (__jo_vdp1_frames_sent != JO_SHARED(__jo_vdp1_frames_done))
-        ;
+        JO_HARDWARE_WAIT();
 #endif
 }
 
 bool                                    __jo_vdp1_copy_texture(const void * const src, void * const dest, const unsigned int size)
 {
+#ifdef JO_PC
+    // (nothing starts a DMA when its registers are written: the caller's other copy)
+    return (false);
+#else
     unsigned int                        done;
     unsigned int                        piece;
 
@@ -1849,6 +1861,7 @@ bool                                    __jo_vdp1_copy_texture(const void * cons
     }
     JO_SHARED(__jo_vdp1_texture_copy) = false;
     return (true);
+#endif
 }
 
 void                                    __jo_vdp1_frame_start(void)
@@ -1868,7 +1881,7 @@ void                                    __jo_vdp1_end_frame(void)
     {
         jo_vdp1_wait_frames_sent();
         while (JO_SHARED(__jo_vdp1_pending_table) || jo_vdp1_dma_busy())
-            ;
+            JO_HARDWARE_WAIT();
         jo_vdp1_measure_vblank_erase();
     }
     frame = __jo_vdp1_frame;
@@ -1899,7 +1912,7 @@ void                                    __jo_vdp1_end_frame(void)
     // (at 60 frames per second there is no field to wait for)
     if (JO_VDP1_PACED && JO_VDP1_MANUAL_CHANGE)
         while (JO_SHARED(__jo_vdp1_vblank_fields) - JO_SHARED(__jo_vdp1_frame_field) < __jo_core_framerate - 1)
-            ;
+            JO_HARDWARE_WAIT();
 #ifdef JO_COMPILE_WITH_DUAL_CPU_SUPPORT
     if (__jo_core_is_slave_running())
     {
@@ -1917,15 +1930,15 @@ void                                    __jo_vdp1_end_frame(void)
             const unsigned int          tag = frame->tag;
 
             while (JO_SHARED(__jo_vdp1_pending_table) && JO_SHARED(__jo_vdp1_pending_tag) != tag)
-                ;
+                JO_HARDWARE_WAIT();
         }
         frame = (frame == &__jo_vdp1_frames[0]) ? &__jo_vdp1_frames[1] : &__jo_vdp1_frames[0];
         // The previous frame of this buffer must be in the VRAM (the slave CPU is usually done since a long time)
         while (__jo_vdp1_frames_sent - JO_SHARED(__jo_vdp1_frames_done) > 1)
-            ;
+            JO_HARDWARE_WAIT();
         // The SCU DMA may still read the buffer (or already copy the frame just sent: the wait is short)
         while (jo_vdp1_dma_busy())
-            ;
+            JO_HARDWARE_WAIT();
         JO_ZERO(frame->count);
         JO_ZERO(frame->window_change_count);
         __jo_vdp1_frame = frame;
@@ -1938,7 +1951,7 @@ void                                    __jo_vdp1_end_frame(void)
     jo_vdp1_send_frame(frame);
     // The SCU DMA reads the buffer of the frame
     while (jo_vdp1_dma_busy())
-        ;
+        JO_HARDWARE_WAIT();
     JO_ZERO(frame->count);
     JO_ZERO(frame->window_change_count);
 }
@@ -1951,10 +1964,10 @@ void                                    __jo_vdp1_set_framerate_mode(void)
     // The frames sent are in the VRAM (the slave CPU copies them), given to the VDP1 (at a VBLANK) and drawn
     jo_vdp1_wait_frames_sent();
     while (JO_SHARED(__jo_vdp1_pending_table) || jo_vdp1_dma_busy())
-        ;
+        JO_HARDWARE_WAIT();
     field = JO_SHARED(__jo_vdp1_vblank_fields);
     while ((JO_VDP1_EDSR & JO_VDP1_EDSR_CURRENT_END) == 0 && JO_SHARED(__jo_vdp1_vblank_fields) - field < 4)
-        ;
+        JO_HARDWARE_WAIT();
     sr = __jo_core_disable_interrupts();
     // 1 cycle: the VDP1 draws the last table again at each field; manual change: the image shown stays until the next
     // table is drawn (the next change of the frame buffers starts its drawing)
@@ -2121,6 +2134,7 @@ void                                    __jo_vdp1_wait_previous_table(const unsi
             JO_SHARED(__jo_vdp1_vblank_fields) != JO_SHARED(__jo_vdp1_flip_field) &&
             (JO_VDP1_EDSR & JO_VDP1_EDSR_CURRENT_END) != 0)
             return;
+        JO_HARDWARE_WAIT();
     }
 }
 

@@ -249,8 +249,8 @@ t_tga_error_code                            __jo_tga_load(jo_raw_img *img, const
         return (JO_TGA_UNSUPPORTED_FORMAT);
     }
     header = (__jo_tga_header *)*stream;
-    img->width = jo_swap_endian_short(header->width);
-    img->height = jo_swap_endian_short(header->height);
+    img->width = jo_little_endian_short(header->width);
+    img->height = jo_little_endian_short(header->height);
     *bits = header->image_pixel_size;
     __jo_tga_end = len >= 0 ? (const unsigned char *)*stream + len : JO_NULL;
     // (1 color mapped, 2 true color, 3 gray; 9 to 11: the same compressed (RLE), see jo_tga_rle_unpack())
@@ -263,7 +263,7 @@ t_tga_error_code                            __jo_tga_load(jo_raw_img *img, const
          (JO_DIV_BY_8(header->color_map_entry_depth + 1) < 2 || JO_DIV_BY_8(header->color_map_entry_depth + 1) > 4)) ||
         (len >= 0 && ((unsigned int)len < sizeof(*header) ||
                      (unsigned long long)len < sizeof(*header) + header->id_length +
-                     (*bits == JO_TGA_8_BITS ? (unsigned long long)(unsigned short)jo_swap_endian_short(header->color_map_length) * JO_DIV_BY_8(header->color_map_entry_depth + 1) : 0) +
+                     (*bits == JO_TGA_8_BITS ? (unsigned long long)(unsigned short)jo_little_endian_short(header->color_map_length) * JO_DIV_BY_8(header->color_map_entry_depth + 1) : 0) +
                      ((header->image_type & JO_TGA_RLE) ? 0 : (unsigned long long)img->width * img->height * JO_DIV_BY_8(*bits)))))
     {
 #ifdef JO_DEBUG
@@ -306,7 +306,7 @@ static char                             *__jo_tga_read_header(char * restrict st
         unsigned short                  color;
 
         palette = __jo_tga_default_palette;
-        palette_length = jo_swap_endian_short(header->color_map_length);
+        palette_length = jo_little_endian_short(header->color_map_length);
         // (the size of a color of the palette: 3 bytes for 24 bits, 4 for 32 bits, 2 for 15 or 16 bits. The colors were
         // read as 3 bytes: the other sizes gave wrong colors and moved the pixels)
         entry_size = JO_DIV_BY_8(header->color_map_entry_depth + 1);

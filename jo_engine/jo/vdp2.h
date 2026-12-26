@@ -1375,11 +1375,16 @@ typedef struct
     bool                            long_map;
 }                                   jo_vdp2_rotation_screen;
 
+#ifdef JO_PC
+// (JO_PAIR(), for a table made by the compiler too)
+# define JO_VDP2_LONG_MAP_ENTRY(CELL, PALETTE)  (((unsigned int)(CELL) << 16) | (unsigned int)(PALETTE))
+#else
 /** @brief An entry of a map of 32 bits (jo_vdp2_rotation_screen.long_map)
  *  @param CELL Its place in the VRAM: in cells of 16 colors (32 bytes)
  *  @param PALETTE 0 to 127: a group of 16 colors, or a palette x 16
  */
 # define JO_VDP2_LONG_MAP_ENTRY(CELL, PALETTE)  (((unsigned int)(PALETTE) << 16) | (unsigned int)(CELL))
+#endif
 
 /** @brief Show RBG0 with the data of the game (in the place of jo_vdp2_enable_rbg0())
  *  @param screen What it shows

@@ -229,6 +229,7 @@ static void                         jo_audio_driver_post(const unsigned short * 
     if (next == JO_AUDIO_RAM16(JO_DRIVER_TAIL))
     {
         JO_AUDIO_RAM16(JO_DRIVER_HEAD) = (unsigned short)__jo_audio_driver_head;
+        JO_SOUND_DRIVER();
         for (JO_ZERO(k); next == JO_AUDIO_RAM16(JO_DRIVER_TAIL); ++k)
             if (k > JO_AUDIO_DRIVER_TIMEOUT)
             {
@@ -246,7 +247,10 @@ static void                         jo_audio_driver_post(const unsigned short * 
 static  __jo_force_inline void      jo_audio_driver_flush(void)
 {
     if (__jo_audio_driver_running)
+    {
         JO_AUDIO_RAM16(JO_DRIVER_HEAD) = (unsigned short)__jo_audio_driver_head;
+        JO_SOUND_DRIVER();
+    }
 }
 
 /*
@@ -359,6 +363,10 @@ static bool                         jo_audio_job_post(jo_audio_job_area * const 
         }
         jo_cpu_pause();
     }
+#ifdef JO_PC
+    jo_memcpy((void *)(JO_SOUND_RAM + area->start + at), data, bytes);
+    JO_UNUSED_ARG(full); JO_UNUSED_ARG(tail); JO_UNUSED_ARG(dst32); JO_UNUSED_ARG(dst16);
+#else
     // The bytes (by 32 bits when the data is aligned: the writes on the B bus are slow), the last word completed with zeros
     full = bytes & ~(sizeof(unsigned int) - 1);
     if (JO_MOD_POW2((unsigned int)data, sizeof(unsigned int)) == 0)
@@ -380,6 +388,7 @@ static bool                         jo_audio_job_post(jo_audio_job_area * const 
             tail |= (unsigned int)data[i] << JO_MULT_BY_8(sizeof(unsigned int) - 1 - (i - full));
         *(volatile unsigned int *)(JO_SOUND_RAM + area->start + at + full) = tail;
     }
+#endif
     area->head = at + size;
     i = __jo_audio_job_head & (JO_DRIVER_JOB_LENGTH - 1);
     __jo_audio_job_bytes_at[i] = area->start + at;
@@ -395,6 +404,7 @@ static bool                         jo_audio_job_post(jo_audio_job_area * const 
     job[7] = (unsigned short)(place & (ring_samples - 1));
     __jo_audio_job_head = (__jo_audio_job_head + 1) & 0xFFFF;
     JO_AUDIO_RAM16(JO_DRIVER_JOB_HEAD) = (unsigned short)__jo_audio_job_head;
+    JO_SOUND_DRIVER();
     return (true);
 }
 
@@ -413,6 +423,9 @@ static bool                         jo_audio_driver_start(void)
     JO_ZERO(__jo_audio_driver_head);
     JO_ZERO(__jo_audio_job_head);
     __jo_smpc_command(EnableSoundCPU);
+#ifdef JO_PC
+    __jo_pc_sound_driver_start();
+#endif
     // (the driver writes its state when it runs: a few microseconds)
     for (JO_ZERO(i); i < JO_AUDIO_DRIVER_TIMEOUT; ++i)
         if (JO_AUDIO_RAM16(JO_DRIVER_STATE) == JO_DRIVER_MAGIC)
@@ -689,6 +702,7 @@ void		                    jo_audio_init(void)
         JO_SCSP_SLOT(i, JO_SCSP_SLOT_DSP_INPUT) = 0;
     }
     JO_SCSP_SLOT(0, JO_SCSP_SLOT_CONTROL) = JO_SCSP_KEY_ON_EXECUTE;
+    JO_SOUND_KEYS();
     for (JO_ZERO(i); i < JO_AUDIO_CACHE_ENTRIES; ++i)
         __jo_audio_cache[i].data = JO_NULL;
     for (JO_ZERO(i); i < JO_SOUND_MAX_CHANNEL; ++i)
@@ -843,6 +857,7 @@ static void                         jo_audio_start_slots(void)
         JO_SCSP_SLOT(slot, JO_SCSP_SLOT_CONTROL) = (JO_SCSP_SLOT(slot, JO_SCSP_SLOT_CONTROL) & JO_SCSP_KEY_MASK) |
                                                    (i == last ? JO_SCSP_KEY_ON_EXECUTE : 0);
     }
+    JO_SOUND_KEYS();
     jo_audio_wait_samples();
     for (JO_ZERO(i); i <= last; ++i)
     {
@@ -853,6 +868,7 @@ static void                         jo_audio_start_slots(void)
         JO_SCSP_SLOT(slot, JO_SCSP_SLOT_CONTROL) = (__jo_audio_pending_regs[i][0] & JO_SCSP_KEY_MASK) | JO_SCSP_KEY_ON |
                                                    (i == last ? JO_SCSP_KEY_ON_EXECUTE : 0);
     }
+    JO_SOUND_KEYS();
     JO_ZERO(__jo_audio_pending_count);
 }
 
@@ -962,6 +978,7 @@ static void                         jo_audio_key_off(const unsigned int slot)
     }
 #endif
     JO_SCSP_SLOT(slot, JO_SCSP_SLOT_CONTROL) = (JO_SCSP_SLOT(slot, JO_SCSP_SLOT_CONTROL) & JO_SCSP_KEY_MASK) | JO_SCSP_KEY_ON_EXECUTE;
+    JO_SOUND_KEYS();
 }
 
 /** @brief Convert a Jo Engine pan to a SCSP pan
@@ -1399,6 +1416,7 @@ static void                         jo_audio_tone_init(void)
     {
         // (32000: a little lower than the maximum, the interpolation of the SCSP doesn't overflow)
         v = (int)((s0 * 32000) >> 30);
+        v = (short)JO_SAMPLE16(v);
         wave[JO_AUDIO_TONE_GUARD + n] = (short)v;
         if (n < JO_AUDIO_TONE_GUARD)
             wave[JO_AUDIO_TONE_GUARD + JO_AUDIO_TONE_SAMPLES + n] = (short)v;
@@ -2293,21 +2311,25 @@ static void                         jo_audio_music_flush(void)
         // (the copy of the first sample of the ring after its end)
         i = (JO_AUDIO_MUSIC_RING_SAMPLES - w) & JO_AUDIO_MUSIC_RING_MASK;
         if (i < count)
-            ring[JO_AUDIO_MUSIC_RING_SAMPLES] = src[i];
+            ring[JO_AUDIO_MUSIC_RING_SAMPLES] = (short)JO_SAMPLE16(src[i]);
         JO_ZERO(i);
         while (i < count)
         {
             n = JO_MIN(count - i, JO_AUDIO_MUSIC_RING_SAMPLES - w);
             if (w & 1)
             {
-                ring[w++] = src[i++];
+                ring[w++] = (short)JO_SAMPLE16(src[i]);
+                ++i;
                 --n;
             }
             ring32 = (volatile unsigned int *)(ring + w);
             for (; n >= 2; n -= 2, i += 2, w += 2)
-                *ring32++ = ((unsigned int)(unsigned short)src[i] << 16) | (unsigned short)src[i + 1];
+                *ring32++ = JO_SAMPLE32(((unsigned int)(unsigned short)src[i] << 16) | (unsigned short)src[i + 1]);
             if (n != 0)
-                ring[w++] = src[i++];
+            {
+                ring[w++] = (short)JO_SAMPLE16(src[i]);
+                ++i;
+            }
             w &= JO_AUDIO_MUSIC_RING_MASK;
         }
     }
@@ -2343,7 +2365,7 @@ static void                         jo_audio_music_decode_pcm(unsigned int frame
                 // (a word per sample: the buffer and its samples are 4 bytes aligned)
                 for (JO_ZERO(k); k < n; ++k, p += 4)
                 {
-                    value = *(const unsigned int *)p;
+                    value = JO_SAMPLE32(*(const unsigned int *)p);
                     left[k] = (short)__builtin_bswap16((unsigned short)(value >> 16));
                     right[k] = (short)__builtin_bswap16((unsigned short)value);
                 }
@@ -2675,6 +2697,7 @@ static void                         jo_audio_music_vblank(void)
     if (!__jo_audio_music.playing || __jo_audio_music.paused || __jo_audio_music.ended)
         return;
     JO_SCSP_COMMON(JO_SCSP_COMMON_MONITOR) = JO_SCSP_MONITOR_SLOT(JO_AUDIO_MUSIC_LEFT_SLOT);
+    JO_SOUND_MONITOR();
     block = JO_SCSP_MONITOR_BLOCK(JO_SCSP_COMMON(JO_SCSP_COMMON_MONITOR)) & 3;
     if (block != __jo_audio_music.block)
     {
@@ -3242,7 +3265,7 @@ static void                         jo_audio_stream_put(const unsigned int chann
                 *ring32++ = *(const unsigned int *)src;
         else
             for (; n >= 2; n -= 2, src += 2, w += 2)
-                *ring32++ = ((unsigned int)(unsigned short)src[0] << 16) | (unsigned short)src[1];
+                *ring32++ = JO_PAIR(((unsigned int)(unsigned short)src[0] << 16) | (unsigned short)src[1]);
         if (n != 0)
             ring[w++] = *src++;
         w &= mask;
@@ -3264,24 +3287,29 @@ static void                         jo_audio_stream_put_pcm8(const unsigned int 
     w = place & (__jo_audio_stream.ring_samples - 1);
     n = (__jo_audio_stream.ring_samples - w) & (__jo_audio_stream.ring_samples - 1);
     if (n < count)
-        ring[__jo_audio_stream.ring_samples] = (unsigned short)(src[n] << 8);
+        ring[__jo_audio_stream.ring_samples] = JO_SAMPLE16(src[n] << 8);
     while (count != 0)
     {
         n = JO_MIN(count, __jo_audio_stream.ring_samples - w);
         count -= n;
         if (w & 1)
         {
-            ring[w++] = (unsigned short)(*src++ << 8);
+            ring[w++] = JO_SAMPLE16(*src << 8);
+            ++src;
             --n;
         }
         words = (volatile unsigned int *)(ring + w);
         for (pairs = n >> 1; pairs != 0; --pairs)
         {
             high = (unsigned int)*src++ << 24;
-            *words++ = high | ((unsigned int)*src++ << 8);
+            *words++ = JO_SAMPLE32(high | ((unsigned int)*src << 8));
+            ++src;
         }
         if (n & 1)
-            *(volatile unsigned short *)words = (unsigned short)(*src++ << 8);
+        {
+            *(volatile unsigned short *)words = JO_SAMPLE16(*src << 8);
+            ++src;
+        }
         w = 0;
     }
 }
@@ -3295,6 +3323,7 @@ static void                         jo_audio_stream_vblank(void)
     if (!__jo_audio_stream.playing)
         return;
     JO_SCSP_COMMON(JO_SCSP_COMMON_MONITOR) = JO_SCSP_MONITOR_SLOT(JO_AUDIO_MUSIC_LEFT_SLOT);
+    JO_SOUND_MONITOR();
     blocks = __jo_audio_stream.ring_samples / JO_AUDIO_STREAM_BLOCK_SAMPLES;
     block = JO_SCSP_MONITOR_BLOCK(JO_SCSP_COMMON(JO_SCSP_COMMON_MONITOR)) & (blocks - 1);
     if (block == __jo_audio_stream.block)
@@ -3455,14 +3484,14 @@ static void                         jo_audio_stream_decode_ima(const unsigned ch
         {
             value = *p;
             JO_AUDIO_IMA_DECODE(value >> 2, sample, index);
-            __jo_audio_stream_stage[k] = (short)sample;
+            __jo_audio_stream_stage[k] = (short)JO_SAMPLE16(sample);
             JO_AUDIO_IMA_DECODE(value << 2, sample, index);
-            __jo_audio_stream_stage[k + 1] = (short)sample;
+            __jo_audio_stream_stage[k + 1] = (short)JO_SAMPLE16(sample);
         }
         if (k < n)
         {
             JO_AUDIO_IMA_DECODE((unsigned int)*p >> 2, sample, index);
-            __jo_audio_stream_stage[k] = (short)sample;
+            __jo_audio_stream_stage[k] = (short)JO_SAMPLE16(sample);
         }
         jo_audio_stream_put(channel, __jo_audio_stream_stage, n, __jo_audio_stream.written + done);
     }

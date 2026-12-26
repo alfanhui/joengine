@@ -1,4 +1,4 @@
-"""Make the documentation and the C header of the level format from schema.py
+"""Make the documentation, the C header and the byte order table (PC build) of the level format from schema.py
 
     python3 Compiler/COMMON/jo_level gen        (from the root of the repository)
 """
@@ -12,6 +12,7 @@ from .level import _layout
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..'))
 DOC = os.path.join(ROOT, 'Documentation', 'level_format.md')
 HEADER = os.path.join(ROOT, 'jo_engine', 'jo', 'level_format.h')
+SWAP = os.path.join(ROOT, 'jo_engine', 'pc', 'pc_level_swap.h')
 
 
 def _table(fields):
@@ -190,7 +191,34 @@ def make_header():
     return '\n'.join(out)
 
 
+def make_swap():
+    """What pc_level.c needs to put a file in the byte order of a PC: the sizes of the fields"""
+    def sizes(fields):
+        return '"%s"' % ''.join(str(TYPES[f.type][1]) * f.count for f in fields)
+
+    out = ['/* Made by Compiler/COMMON/jo_level/gen.py from Compiler/COMMON/jo_level/schema.py: change the schema, not this file.',
+           '   Included by pc_level.c */',
+           '#define FILE_FIELDS     %s' % sizes(FILE_HEADER), '#define ENTRY_FIELDS    %s' % sizes(DIRECTORY_ENTRY), '',
+           'static const section    sections[] = {']
+    for s in SECTIONS:
+        places = {f.name: (o, f.size) for f, o in zip(s.header, _layout(s.header)[0])}
+        arrays = []
+        for a in s.arrays:
+            if TYPES[a.type][1] == 1:   # (bytes: as they are)
+                continue
+            assert a.count_field or a.count_expr == 'n * n', a.count_expr
+            count = places[a.count_field or 'n']
+            arrays.append('{%d, %d, %d, %d, %d}' % (places[a.offset_field][0], TYPES[a.type][1], count[0], count[1], not a.count_field))
+        if s.header or s.record:
+            assert len(arrays) < 4
+            out.append('    {"%s", %s, %s, {%s}},' % (s.id, sizes(s.header), sizes(s.record), ', '.join(arrays) or '{0, 0, 0, 0, 0}'))
+    return '\n'.join(out + ['    {"", "", "", {{0, 0, 0, 0, 0}}},', '};', ''])
+
+
 def write_all():
+    with open(SWAP, 'w', newline='\n') as f:
+        f.write(make_swap())
+    print('written', os.path.relpath(SWAP, ROOT))
     for path, text in ((DOC, make_doc()), (HEADER, make_header())):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, 'w', newline='\r\n') as f:

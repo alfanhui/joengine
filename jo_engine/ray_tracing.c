@@ -38,6 +38,9 @@
 #include "jo/jo.h"
 #include "internal/tools.h"
 #include "internal/vdp2_malloc.h"
+#ifdef JO_PC
+# include <stddef.h>
+#endif
 
 #ifdef JO_COMPILE_WITH_FS_SUPPORT
 
@@ -327,6 +330,56 @@ typedef struct
 }                                       jo_ray_data;
 
 static jo_ray_data                      *__jo_ray = JO_NULL;
+
+#ifdef JO_PC
+
+/** @brief The numbers of the start of the file, of a scene, of a pose, in the order of this computer (see JO_DISC16() and JO_DISC32()) */
+static void                             jo_ray_pc_file(jo_ray_file * const file)
+{
+    int                                 i;
+
+    JO_DISC32(&file->magic, 1);
+    JO_DISC16(&file->kind, 2);
+    JO_DISC32(&file->pose_bytes, 1);
+    for (JO_ZERO(i); i < JO_RAY_TRACING_MOST; ++i)
+        JO_DISC32(&file->entries[i].place, 2);
+    JO_DISC16(file->light_colors, JO_COUNT_OF(file->light_colors) + JO_COUNT_OF(file->sky));
+    JO_DISC32(file->around, JO_RAY_VIEW_LINES);
+    JO_DISC16(file->floor_colors, JO_COUNT_OF(file->floor_colors));
+}
+
+static void                             jo_ray_pc_scene(jo_ray_scene * const scene)
+{
+    JO_DISC32(&scene->poses, 1);
+    JO_DISC16(&scene->pose_frames, 2);
+    JO_DISC32(&scene->black, (sizeof(*scene) - offsetof(jo_ray_scene, black)) / sizeof(int));
+}
+
+static void                             jo_ray_pc_pose(jo_ray_pose * const pose)
+{
+    unsigned int                        *word;
+    unsigned int                        words;
+    int                                 kind;
+    int                                 spans;
+
+    JO_DISC16(pose, sizeof(*pose) / sizeof(short));
+    // (the coefficients: a word per pixel. The codes: 4 in a word, the first one in its high byte)
+    for (JO_ZERO(kind); kind < JO_RAY_KINDS; ++kind)
+    {
+        word = (unsigned int *)(pose + 1) + (kind ? pose->black_start : 0);
+        for (spans = kind ? pose->black_spans : pose->spans; spans; --spans)
+        {
+            JO_DISC16(word, 2);
+            words = ((const jo_ray_span *)word)->count;
+            if (kind)
+                words = (words + 3) / 4;
+            JO_DISC32(++word, words);
+            word += words;
+        }
+    }
+}
+
+#endif
 /** @brief The next file, and its picture (see jo_ray_tracing_change()) */
 static char                             __jo_ray_next_file[JO_FS_MAX_FILENAME_LENGTH + 1] = "";
 static int                              __jo_ray_next_index = 0;
@@ -420,10 +473,12 @@ static void                             jo_ray_write_band(void)
     jo_lz_decompress((const unsigned char *)(shape + 1) + shape->places[number], (unsigned char *)__jo_ray->buffer);
     band = (const jo_ray_band *)__jo_ray->buffer;
     rays = (const jo_ray_band_rays *)(band + 1);
+    JO_DISC16(__jo_ray->buffer, sizeof(*band) / sizeof(short));
     cells = (const char *)rays;
     if (number >= JO_RAY_SHAPE_FIRST_BAND)
     {
         cells = (const char *)(rays + 1);
+        JO_DISC16((void *)rays->depths, sizeof(rays->depths) / sizeof(short));
         for (JO_ZERO(i); i < JO_RAY_BAND_LINES; ++i)
             jo_ray_write_line(rays, i, number * JO_RAY_BAND_LINES + i, shape->shift);
     }
@@ -482,6 +537,9 @@ static bool                             jo_ray_read_shapes(void)
         __jo_ray->shapes[i] = shape;
         if (shape == JO_NULL || !jo_fs_read_exact(&__jo_ray->cd, shape, __jo_ray->file->entries[i].size))
             return (false);
+        JO_DISC32(&shape->shift, 1);
+        JO_DISC16(shape->colors, JO_COUNT_OF(shape->colors));
+        JO_DISC32(shape->places, JO_COUNT_OF(shape->places));
     }
     return (true);
 }
@@ -498,6 +556,7 @@ static bool                             jo_ray_load_shapes(void)
         return (false);
     done = jo_fs_read_exact(&__jo_ray->cd, &__jo_ray->axes, sizeof(__jo_ray->axes)) &&
            jo_fs_read_exact(&__jo_ray->cd, floor, JO_RAY_TEXTURE_WIDTH * JO_RAY_TEXTURE_LINES);
+    JO_DISC32(&__jo_ray->axes, sizeof(__jo_ray->axes) / sizeof(int));
     if (done)
         jo_dma_copy(floor, __jo_ray->vram[JO_RAY_BANK_FLOOR], JO_RAY_TEXTURE_WIDTH * JO_RAY_TEXTURE_LINES);
     jo_free(floor);
@@ -647,6 +706,10 @@ static  __jo_force_inline int           jo_ray_frame_lines(void)
 /** @brief The line of the VBLANK, 0 out of it. The read of EXTEN keeps it in VCNT, unless it is kept by a light gun: the first one then */
 static int                              jo_ray_vblank_line(void)
 {
+#ifdef JO_PC
+    // (the picture is made at the VBLANK, at once: the memory is free the rest of the time, and there is time for all)
+    return (JO_TV_HEIGHT);
+#else
     int                                 line;
 
     if (!(JO_VDP2_TVSTAT & JO_RAY_TVSTAT_VBLANK))
@@ -655,6 +718,7 @@ static int                              jo_ray_vblank_line(void)
         return (JO_TV_HEIGHT);
     line = JO_VDP2_VCNT & JO_RAY_VCNT_MASK;
     return (line > JO_RAY_LINES_PAL ? line + jo_ray_frame_lines() - JO_RAY_VCNT_END : line);
+#endif
 }
 
 /** @brief Is it the start of the VBLANK? A frame that read the CD ends anywhere */
@@ -792,6 +856,7 @@ static bool                             jo_ray_read_band(void)
     if (!jo_fs_read_exact(&__jo_ray->cd, packed, (unsigned int)__jo_ray->scene.band_sizes[__jo_ray->next_part]))
         return (false);
     jo_lz_decompress(packed, (unsigned char *)__jo_ray->buffer);
+    JO_DISC32(__jo_ray->buffer, JO_RAY_BAND_LINES * JO_RAY_AREA_WIDTH);
     in = (const unsigned int *)__jo_ray->buffer;
     out = __jo_ray->rays + JO_RAY_AREA_LEFT + __jo_ray->next_part * JO_RAY_BAND_LINES * JO_RAY_AREA_WIDTH;
     for (JO_ZERO(i); i < JO_RAY_BAND_LINES * JO_RAY_AREA_WIDTH; ++i)
@@ -810,14 +875,29 @@ static bool                             jo_ray_read_pose(void)
     pose = jo_malloc(size);
     jo_malloc_set_slow_memory_first(false);
     __jo_ray->poses[__jo_ray->next_part] = (const jo_ray_pose *)pose;
+#ifdef JO_PC
+    if (pose == JO_NULL || !jo_fs_read_exact(&__jo_ray->cd, pose, size))
+        return (false);
+    jo_ray_pc_pose((jo_ray_pose *)pose);
+    return (true);
+#else
     return (pose != JO_NULL && jo_fs_read_exact(&__jo_ray->cd, pose, size));
+#endif
 }
 
 static bool                             jo_ray_open_scene(void)
 {
     jo_ray_free_poses();
+#ifdef JO_PC
+    if (!jo_ray_open() || !jo_fs_seek_forward(&__jo_ray->cd, __jo_ray->file->entries[__jo_ray->current].place) ||
+        !jo_fs_read_exact(&__jo_ray->cd, &__jo_ray->scene, sizeof(__jo_ray->scene)))
+        return (false);
+    jo_ray_pc_scene(&__jo_ray->scene);
+    return (true);
+#else
     return (jo_ray_open() && jo_fs_seek_forward(&__jo_ray->cd, __jo_ray->file->entries[__jo_ray->current].place) &&
             jo_fs_read_exact(&__jo_ray->cd, &__jo_ray->scene, sizeof(__jo_ray->scene)));
+#endif
 }
 
 /** @brief The first pose in the fast memory, in how many parts it is written */
@@ -961,6 +1041,7 @@ static bool                             jo_ray_load_scenes(void)
         __jo_ray->pose_ready[i] = (unsigned int *)((unsigned int)__jo_ray->pose_memory + (unsigned int)i * __jo_ray->file->pose_bytes);
     if (!jo_fs_read_exact(&__jo_ray->cd, __jo_ray->colors, JO_RAY_PALETTES * JO_RAY_PALETTE_BYTES) || !jo_fs_read_exact(&__jo_ray->cd, __jo_ray->buffer, size))
         return (false);
+    JO_DISC16(__jo_ray->colors, JO_RAY_PALETTES * JO_RAY_PALETTE_BYTES / sizeof(jo_color));
     jo_ray_set_palette();
     jo_ray_close();
     jo_dma_copy(__jo_ray->buffer, cells, size);
@@ -1159,7 +1240,12 @@ static bool                             jo_ray_read_file(const char * const file
     __jo_ray->file = (jo_ray_file *)jo_malloc(sizeof(*__jo_ray->file));
     if (__jo_ray->file == JO_NULL || !jo_ray_open())
         return (false);
-    if (!jo_fs_read_exact(&__jo_ray->cd, __jo_ray->file, sizeof(*__jo_ray->file)) || __jo_ray->file->magic != JO_RAY_MAGIC)
+    if (!jo_fs_read_exact(&__jo_ray->cd, __jo_ray->file, sizeof(*__jo_ray->file)))
+        return (false);
+#ifdef JO_PC
+    jo_ray_pc_file(__jo_ray->file);
+#endif
+    if (__jo_ray->file->magic != JO_RAY_MAGIC)
         return (false);
     for (JO_ZERO(i); i < JO_RAY_BANKS; ++i)
         if ((__jo_ray->vram[i] = jo_vdp2_malloc_bank(i)) == JO_NULL)

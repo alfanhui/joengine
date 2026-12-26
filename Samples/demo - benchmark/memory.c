@@ -137,6 +137,7 @@ static void __attribute__((noinline)) scu_dma_copy_to_vdp1(void)
     JO_SCU_DMA_ADD(0) = JO_SCU_DMA_ADD_READ4_WRITE2;
     JO_SCU_DMA_MODE(0) = JO_SCU_DMA_MODE_DIRECT;
     JO_SCU_DMA_ENABLE(0) = JO_SCU_DMA_ENABLE_START;
+    JO_SCU_DMA_STARTED(0);
     scu_dma_wait();
 }
 
@@ -162,6 +163,7 @@ static void __attribute__((noinline)) scu_dma_indirect_copy_to_vdp1(void)
     JO_SCU_DMA_ADD(0) = JO_SCU_DMA_ADD_READ4_WRITE2;
     JO_SCU_DMA_MODE(0) = JO_SCU_DMA_MODE_INDIRECT;
     JO_SCU_DMA_ENABLE(0) = JO_SCU_DMA_ENABLE_START;
+    JO_SCU_DMA_STARTED(0);
     scu_dma_wait();
 }
 

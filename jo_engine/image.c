@@ -70,7 +70,9 @@ static void             jo_bin_copy_pixels(jo_color *dest, const unsigned short 
         for (i = size >> 1; i > 0; --i)
         {
             w = *s32++;
+#ifndef JO_PC
             w = ((w >> 8) & 0x00FF00FFu) | ((w << 8) & 0xFF00FF00u);
+#endif
             if (transparent_color != JO_COLOR_Transparent)
             {
                 if ((w >> 16) == transparent_color)
@@ -86,7 +88,7 @@ static void             jo_bin_copy_pixels(jo_color *dest, const unsigned short 
     }
     for (i = 0; i < size; ++i)
     {
-        dest[i] = jo_swap_endian_ushort(src[i]);
+        dest[i] = jo_little_endian_ushort(src[i]);
         if (transparent_color != JO_COLOR_Transparent && dest[i] == transparent_color)
             dest[i] = JO_COLOR_Transparent;
     }
@@ -104,7 +106,7 @@ unsigned short      *__jo_bin_load(jo_img *img, const char * const sub_dir, cons
         return (JO_NULL);
     // (a file shorter than its header and its pixels, truncated or not a BIN image: the pixels were read after the end of
     // its buffer)
-    if (len < 4 || (unsigned int)jo_swap_endian_ushort(*stream) * jo_swap_endian_ushort(*(stream + 1)) > (unsigned int)(len - 4) / 2)
+    if (len < 4 || (unsigned int)jo_little_endian_ushort(*stream) * jo_little_endian_ushort(*(stream + 1)) > (unsigned int)(len - 4) / 2)
     {
 #ifdef JO_DEBUG
         jo_core_error("%s: Bad BIN image", filename);
@@ -112,8 +114,8 @@ unsigned short      *__jo_bin_load(jo_img *img, const char * const sub_dir, cons
         jo_free(stream);
         return (JO_NULL);
     }
-    img->width = jo_swap_endian_ushort(*stream);
-    img->height = jo_swap_endian_ushort(*(stream + 1));
+    img->width = jo_little_endian_ushort(*stream);
+    img->height = jo_little_endian_ushort(*(stream + 1));
     if (img->data == JO_NULL)
         img->data = stream;
     if (img->data == JO_NULL)
@@ -149,8 +151,8 @@ bool                    jo_bin_loader_from_stream(jo_img *img, char *stream, con
 
     // The header and the pixels are 16 bits values (little endian, swapped below)
     data = (unsigned short *)stream;
-    img->width = jo_swap_endian_ushort(*data);
-    img->height = jo_swap_endian_ushort(*(data + 1));
+    img->width = jo_little_endian_ushort(*data);
+    img->height = jo_little_endian_ushort(*(data + 1));
     if (img->data == JO_NULL)
         img->data = (unsigned short *)jo_malloc(img->height * img->width * sizeof(*img->data));
     if (img->data == JO_NULL)

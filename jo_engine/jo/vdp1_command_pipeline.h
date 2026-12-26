@@ -64,6 +64,26 @@ extern "C" {
 /** @brief VDP1 command (32 bytes) */
 typedef struct
 {
+#ifdef JO_PC
+    // Each pair swapped: the engine writes them two by two, as words of 32 bits with the first field in the high half. The
+    // low half comes first in the memory of a PC: with the fields in this order, all these writes are right as they are
+    unsigned short          link;
+    unsigned short          ctrl;
+    unsigned short          colr;
+    unsigned short          pmod;
+    unsigned short          size;
+    unsigned short          srca;
+    short                   ya;
+    short                   xa;
+    short                   yb;
+    short                   xb;
+    short                   yc;
+    short                   xc;
+    short                   yd;
+    short                   xd;
+    unsigned short          reserved;
+    unsigned short          grda;
+#else
     unsigned short          ctrl;
     unsigned short          link;
     unsigned short          pmod;
@@ -80,6 +100,7 @@ typedef struct
     short                   yd;
     unsigned short          grda;
     unsigned short          reserved;
+#endif
 }                           jo_vdp1_command;
 
 /** @brief VDP1 command types (CMDCTRL) */

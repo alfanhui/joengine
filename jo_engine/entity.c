@@ -1327,7 +1327,7 @@ static unsigned int                 __jo_entity_sqrt64(unsigned long long value)
         JO_SH2_DVSR = (int)x;
         JO_SH2_DVDNTH = (int)(value >> 32);
         JO_SH2_DVDNTL = (int)(unsigned int)value;
-        x = (x + (unsigned int)JO_SH2_DVDNTL) >> 1;
+        x = (x + (unsigned int)JO_SH2_QUOTIENT) >> 1;
         while ((unsigned long long)x * x > value)
             --x;
         return (x);
@@ -1515,7 +1515,7 @@ jo_entity                           *jo_entities_ray_hit(const jo_pos3D_fixed * 
         JO_SH2_DVSR = a;
         JO_SH2_DVDNTH = (int)(disc >> 16);
         JO_SH2_DVDNTL = (int)(disc << 16);
-        hit = JO_SH2_DVDNTL;
+        hit = JO_SH2_QUOTIENT;
         // The height of the hit: between the foot and the top
         y = origin->y + jo_fixed_mult(dir->y, hit);
         if (y > e->position.y || y < e->position.y - jo_int2fixed(e->height))

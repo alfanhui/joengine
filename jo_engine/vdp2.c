@@ -426,8 +426,13 @@ typedef union
 {
     struct
     {
+#ifdef JO_PC
+        unsigned short              value;          // (little endian: the low half first)
+        unsigned short              offset;
+#else
         unsigned short              offset;         // Cell in the map
         unsigned short              value;          // Pattern name
+#endif
     };
     // One SH-2 word, with the offset in the high half (big endian).
     unsigned int                    packed;
@@ -632,6 +637,12 @@ static void                         jo_vdp2_commit(void)
         src = __jo_vdp2_shadow + index;
         dst = (volatile unsigned short *)JO_VDP2_REG + index;
         // SHLR puts the current dirty bit in T and advances the mask in one instruction.
+#ifdef JO_PC
+        (void)value;
+        for (; bits; bits >>= 1, ++src, ++dst)
+            if (bits & 1)
+                *dst = *src;
+#else
         __asm__ volatile ("1: shlr %[bits]\n"
                           "bf 2f\n"
                           "mov.w @%[src], %[value]\n"
@@ -643,6 +654,7 @@ static void                         jo_vdp2_commit(void)
                           : [bits] "+&r" (bits), [src] "+&r" (src), [dst] "+&r" (dst), [value] "=&r" (value)
                           :
                           : "t", "memory");
+#endif
     }
 }
 
@@ -2018,8 +2030,8 @@ static void                         jo_vdp2_make_coefficient_entries(void *addr,
         {
             // 32 bits / 32 bits with the division unit (the values are positive)
             JO_SH2_DVSR = d;
-            JO_SH2_DVDNT = JO_INT_TO_FIXED(JO_VDP2_KTABLE_SCALE);
-            q = (unsigned int)JO_SH2_DVDNTL;
+            JO_SH2_START_DIV32(JO_INT_TO_FIXED(JO_VDP2_KTABLE_SCALE));
+            q = (unsigned int)JO_SH2_QUOTIENT;
             r = (int)(JO_INT_TO_FIXED(JO_VDP2_KTABLE_SCALE) - q * d);
         }
         else
@@ -2074,7 +2086,7 @@ static long long                    jo_vdp2_div64(const long long n, const long 
         JO_SH2_DVSR = (int)d;
         JO_SH2_DVDNTH = (int)(n >> 32);
         JO_SH2_DVDNTL = (int)n;
-        return ((long long)(int)JO_SH2_DVDNTL);
+        return ((long long)(int)JO_SH2_QUOTIENT);
     }
     return (n / d);
 }
@@ -2632,12 +2644,12 @@ static void                         jo_vdp2_write_printf_font(const bool outline
             for (JO_ZERO(y); y < JO_VDP2_PRINTF_GLYPH_SIZE; ++y)
                 rows[y] = jo_vdp2_printf_row(c, y, outline);
             for (JO_ZERO(y); y < JO_VDP2_PRINTF_GLYPH_SIZE; ++y)
-                *cell++ = jo_vdp2_tate_glyph_row(rows, y);
+                *cell++ = JO_PIXELS32(jo_vdp2_tate_glyph_row(rows, y));
             continue;
         }
 #endif
         for (JO_ZERO(y); y < 8; ++y)
-            *cell++ = jo_vdp2_printf_row(c, y, outline);
+            *cell++ = JO_PIXELS32(jo_vdp2_printf_row(c, y, outline));
     }
 }
 
@@ -3251,9 +3263,9 @@ void                            jo_img_to_vdp2_cells(const jo_img_8bits * const 
             {
                 if (((unsigned int)cell & 3) == 0)
                 {
-                    *words++ = ((unsigned int)p[0] << 24) | ((unsigned int)p[width] << 16) | ((unsigned int)p[2 * width] << 8) | p[3 * width];
-                    *words++ = ((unsigned int)p[4 * width] << 24) | ((unsigned int)p[5 * width] << 16) | ((unsigned int)p[6 * width] << 8) |
-                               p[7 * width];
+                    *words++ = JO_PIXELS32(((unsigned int)p[0] << 24) | ((unsigned int)p[width] << 16) | ((unsigned int)p[2 * width] << 8) | p[3 * width]);
+                    *words++ = JO_PIXELS32(((unsigned int)p[4 * width] << 24) | ((unsigned int)p[5 * width] << 16) | ((unsigned int)p[6 * width] << 8) |
+                               p[7 * width]);
                 }
                 else
                     for (JO_ZERO(i); i < CELL_HEIGHT; ++i)
@@ -3302,7 +3314,7 @@ static void                     jo_img_16bits_to_vdp2_cells(const jo_img * const
             p = img->data + y * width + (vertical_flip ? x : width - x - 1);
             for (JO_ZERO(c); c < CELL_WIDTH; ++c, p += step)
                 for (JO_ZERO(i); i < CELL_HEIGHT; i += 2)
-                    *words++ = ((unsigned int)p[i * width] << 16) | p[(i + 1) * width];
+                    *words++ = JO_PAIR(((unsigned int)p[i * width] << 16) | p[(i + 1) * width]);
         }
 }
 
@@ -4092,7 +4104,7 @@ bool                            __jo_vdp2_wait_nbg1_swap(void)
         return (false);
     }
     while (__jo_vdp2_nbg1_swapping)
-        ;
+        JO_HARDWARE_WAIT();
     return (true);
 }
 
@@ -5306,7 +5318,7 @@ void                            jo_fade_screens(const jo_scroll_screen screens, 
         __jo_vdp2_at_next_vblank = false;
         vblank = jo_core_get_vblank_count();
         while (jo_core_get_vblank_count() == vblank)
-            ;
+            JO_HARDWARE_WAIT();
     }
 }
 
@@ -5518,7 +5530,7 @@ bool                                    jo_vdp2_set_window_lines(const int windo
             JO_ZERO(start);
         if (stop > last)
             stop = last;
-        *line++ = (unsigned int)((start << 16 | stop) * unit);
+        *line++ = JO_PAIR((unsigned int)((start << 16 | stop) * unit));
     }
     for (; i < JO_VDP2_LINE_WINDOW_LINES; ++i)
         *line++ = JO_VDP2_NO_WINDOW_LINE;
@@ -6354,12 +6366,20 @@ void                                    jo_vdp2_change_rotation_b(const jo_fixed
 {
     volatile unsigned int               *table;
 
+#ifdef JO_PC
+    // (the picture is made at once, at the VBLANK: the program never runs between 2 lines of it. The first values for all of them)
+    (void)table;
+    (void)xst;
+    (void)yst;
+    (void)kast;
+#else
     table = (volatile unsigned int *)(JO_VDP2_VRAM + __jo_vdp2_rparams_offset + JO_VDP2_RPARAM_SIZE);
     table[0] = (unsigned int)xst;
     table[1] = (unsigned int)yst;
     table[JO_VDP2_RPARAM_KAST] = kast;
     // (at once: the register reads the table on the next line, then goes back to 0)
     JO_VDP2_RPRCTL = JO_VDP2_RPRCTL_B;
+#endif
 }
 
 void                                    jo_vdp2_rotation_init(jo_vdp2_rotation_parameter * const p, const int center_x, const int center_y, const int focal)

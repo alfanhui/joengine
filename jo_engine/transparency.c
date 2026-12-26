@@ -437,6 +437,7 @@ static bool                     start_write_row(void)
     if (scu_dma_busy(READ_LEVEL))
         return (false);
     JO_SCU_DMA_ENABLE(WRITE_LEVEL) = JO_SCU_DMA_ENABLE_START;
+    JO_SCU_DMA_STARTED(WRITE_LEVEL);
     ++write_next;
     --write_rows_left;
     return (true);
@@ -474,7 +475,11 @@ static void                     start_write(const layer_table * const table)
     write_next = table->rows;
     write_rows_left = table->count;
     while (!start_write_row())
-        ;
+        JO_HARDWARE_WAIT();
+#ifdef JO_PC
+    // (no interrupt at the end of a DMA, done as soon as it is started: the next rows now)
+    finish_write();
+#endif
 }
 
 static void                     scu_dma_stop(void)
