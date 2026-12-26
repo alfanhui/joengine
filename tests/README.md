@@ -26,6 +26,13 @@ last run), `--no-audio` (the samples run without sound, so faster than real time
 The exit code is 0 when everything passed. The report is `tests/_work/report.html`: failures first, with the reference
 picture, the new picture and their difference. `tests/_work/results.json` has the same results for scripts.
 
+The PC build (`Compiler/COMMON/jo_pc_build.sh`) has a test of its own, without the emulator: `python3 tests/run_pc_tests.py`
+builds each sample for this computer, runs it without a window and compares its pictures with Mednafen's
+(`golden/samples`). What is expected of each one: `golden/pc_samples.json`.
+
+`jo_engine/pc/tests/vdp2` is a program for what no sample shows (a map of 32 bits entries, the image of the VDP1 turned, soft
+sprites, lines and columns moved): copy it in `Samples`, build it for the Saturn and for the PC, the 4 pictures must be the same.
+
 On Linux and macOS: `python3 tests/run_tests.py` (with `--compiler-dir` if needed). Without a display, the harness
 starts `Xvfb`.
 

@@ -1,0 +1,298 @@
+{
+ "demo - 2D storyboard": {
+  "difference": 3.5,
+  "state": "runs"
+ },
+ "demo - 3D": {
+  "difference": 16.6,
+  "state": "runs"
+ },
+ "demo - 3D - programmatically": {
+  "difference": 7.6,
+  "state": "runs"
+ },
+ "demo - 3D baked lights": {
+  "difference": null,
+  "state": "runs"
+ },
+ "demo - 3D bump mapping": {
+  "difference": 15.1,
+  "state": "runs"
+ },
+ "demo - 3D camera": {
+  "difference": 0.2,
+  "state": "runs"
+ },
+ "demo - 3D cel shading": {
+  "difference": 0.9,
+  "state": "runs"
+ },
+ "demo - 3D chrome": {
+  "difference": 9.8,
+  "state": "runs"
+ },
+ "demo - 3D dynamic lights": {
+  "difference": null,
+  "state": "runs"
+ },
+ "demo - 3D fog": {
+  "difference": 13.0,
+  "state": "runs"
+ },
+ "demo - 3D map": {
+  "difference": 18.3,
+  "state": "runs"
+ },
+ "demo - 3D model": {
+  "difference": 1.3,
+  "state": "runs"
+ },
+ "demo - 3D racing effects": {
+  "difference": null,
+  "state": "runs"
+ },
+ "demo - 3D stereoscopy": {
+  "difference": 18.7,
+  "state": "runs"
+ },
+ "demo - 3D vertex animation": {
+  "difference": 7.5,
+  "state": "runs"
+ },
+ "demo - 3D water": {
+  "difference": 4.1,
+  "state": "runs"
+ },
+ "demo - 8bits tga": {
+  "difference": 0.0,
+  "state": "runs"
+ },
+ "demo - VDP2 maze": {
+  "difference": null,
+  "state": "runs"
+ },
+ "demo - advanced 3D": {
+  "difference": 0.3,
+  "state": "runs"
+ },
+ "demo - analog": {
+  "difference": 0.0,
+  "state": "runs"
+ },
+ "demo - analog - mission stick": {
+  "difference": 0.0,
+  "state": "runs"
+ },
+ "demo - analog - wheel": {
+  "difference": 0.0,
+  "state": "runs"
+ },
+ "demo - anti-gravity racing": {
+  "difference": null,
+  "state": "runs"
+ },
+ "demo - audio": {
+  "difference": 0.0,
+  "state": "runs"
+ },
+ "demo - audio reverb": {
+  "difference": 0.0,
+  "state": "runs"
+ },
+ "demo - background": {
+  "difference": 0.0,
+  "state": "runs"
+ },
+ "demo - backup": {
+  "difference": 0.0,
+  "state": "runs"
+ },
+ "demo - benchmark": {
+  "difference": 11.8,
+  "state": "runs"
+ },
+ "demo - bullet": {
+  "difference": 0.0,
+  "state": "runs"
+ },
+ "demo - cpp": {
+  "difference": 4.0,
+  "state": "runs"
+ },
+ "demo - debug console": {
+  "difference": 0.0,
+  "state": "runs"
+ },
+ "demo - display modes": {
+  "difference": 0.1,
+  "state": "runs"
+ },
+ "demo - environment mapping": {
+  "difference": 4.8,
+  "state": "runs"
+ },
+ "demo - everydaycute": {
+  "difference": 0.5,
+  "state": "runs"
+ },
+ "demo - fighters": {
+  "difference": 17.6,
+  "state": "runs"
+ },
+ "demo - filesystem": {
+  "difference": 0.0,
+  "state": "runs"
+ },
+ "demo - first person shooter": {
+  "difference": 0.9,
+  "state": "runs"
+ },
+ "demo - gamepad": {
+  "difference": 0.0,
+  "state": "runs"
+ },
+ "demo - gouraud shading": {
+  "difference": 0.0,
+  "state": "runs"
+ },
+ "demo - hardcoded image": {
+  "difference": 0.0,
+  "state": "runs"
+ },
+ "demo - homing laser": {
+  "difference": 2.1,
+  "state": "runs"
+ },
+ "demo - light gun": {
+  "difference": 7.1,
+  "state": "runs"
+ },
+ "demo - line scroll": {
+  "difference": 0.7,
+  "state": "runs"
+ },
+ "demo - map": {
+  "difference": 0.0,
+  "state": "runs"
+ },
+ "demo - minimal": {
+  "difference": 0.0,
+  "state": "runs"
+ },
+ "demo - mode7": {
+  "difference": 0.0,
+  "state": "runs"
+ },
+ "demo - modem": {
+  "difference": null,
+  "state": "runs"
+ },
+ "demo - modem program": {
+  "difference": null,
+  "state": "runs"
+ },
+ "demo - mouse": {
+  "difference": 0.0,
+  "state": "runs"
+ },
+ "demo - multitap": {
+  "difference": 3.1,
+  "state": "runs"
+ },
+ "demo - nbg2 font": {
+  "difference": 0.0,
+  "state": "runs"
+ },
+ "demo - paint": {
+  "difference": 0.0,
+  "state": "runs"
+ },
+ "demo - printf": {
+  "difference": 0.1,
+  "state": "runs"
+ },
+ "demo - render to image": {
+  "difference": 5.2,
+  "state": "runs"
+ },
+ "demo - serial link": {
+  "difference": 0.0,
+  "state": "runs"
+ },
+ "demo - shooter": {
+  "difference": 4.8,
+  "state": "runs"
+ },
+ "demo - simple water effect": {
+  "difference": 0.0,
+  "state": "runs"
+ },
+ "demo - software rendering": {
+  "difference": 0.3,
+  "state": "runs"
+ },
+ "demo - sonic": {
+  "difference": 0.0,
+  "state": "runs"
+ },
+ "demo - sprite animation": {
+  "difference": 0.0,
+  "state": "runs"
+ },
+ "demo - sprite pack": {
+  "difference": 4.4,
+  "state": "runs"
+ },
+ "demo - tiled map": {
+  "difference": null,
+  "state": "runs"
+ },
+ "demo - tileset": {
+  "difference": 0.0,
+  "state": "runs"
+ },
+ "demo - tracker music": {
+  "difference": null,
+  "state": "runs"
+ },
+ "demo - transparency": {
+  "difference": 7.8,
+  "state": "runs"
+ },
+ "demo - vcd card": {
+  "difference": 0.0,
+  "state": "runs"
+ },
+ "demo - vdp2 map": {
+  "difference": 0.0,
+  "state": "runs"
+ },
+ "demo - vdp2 plane": {
+  "difference": 0.0,
+  "state": "runs"
+ },
+ "demo - vdp2 ray tracing": {
+  "difference": null,
+  "state": "runs"
+ },
+ "demo - vertical screen": {
+  "difference": null,
+  "state": "runs"
+ },
+ "demo - video": {
+  "difference": 0.0,
+  "state": "runs"
+ },
+ "demo - visual novel": {
+  "difference": 0.0,
+  "state": "runs"
+ },
+ "demo - voxel": {
+  "difference": 0.0,
+  "state": "runs"
+ },
+ "demo1": {
+  "difference": 0.0,
+  "state": "runs"
+ }
+}
